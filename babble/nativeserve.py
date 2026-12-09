@@ -197,8 +197,8 @@ class NativeEngine:
             c = LeanConfig.from_dict(raw)
         except HFServeError as exc:
             raise NativeUnavailable(str(exc)) from exc
-        if c.n_kv != c.n_heads:
-            raise NativeUnavailable(f"native engine has no GQA (num_key_value_heads={c.n_kv} != {c.n_heads})")
+        if c.n_kv < 1 or c.n_heads % c.n_kv:
+            raise NativeUnavailable(f"num_key_value_heads={c.n_kv} does not divide num_attention_heads={c.n_heads}")
         if c.n_heads * c.head_dim != c.hidden:
             raise NativeUnavailable(f"head_dim {c.head_dim} x {c.n_heads} heads != hidden {c.hidden}")
         bad = {k: v for k, v in dict(hidden=c.hidden, head_dim=c.head_dim, inter=c.inter, vocab=c.vocab).items() if v % 16}
@@ -228,7 +228,19 @@ class NativeEngine:
                 raise HFServeError(f"snapshot is missing tensor {name}")
             return packed.get_tensor(name)
 
-        h = self.lib.eng_create(self.threads, c.hidden, c.n_heads, c.n_layers, c.n_experts, c.inter, c.vocab, c.max_pos, c.eps)
+        # Optional low-rank head (experiments/gqa_uptrain.py): config.json names a
+        # sidecar with int8 factors A [V, R] and B [R, H]; logits = A (B x).
+        self.lowrank = raw.get("babble_lowrank_head") or None
+        if self.lowrank is not None:
+            rank = int(self.lowrank.get("rank", 0))
+            if rank <= 0 or rank % 16 or not (model_dir / str(self.lowrank.get("file", ""))).exists():
+                raise NativeUnavailable(f"bad babble_lowrank_head {self.lowrank}")
+            if self.head2 is not None:
+                raise NativeUnavailable("BABBLE_NATIVE_HEAD2 and a low-rank head are exclusive")
+        self._lowrank_path = model_dir / str(self.lowrank["file"]) if self.lowrank else None
+        h = self.lib.eng_create_gqa(
+            self.threads, c.hidden, c.n_heads, c.n_kv, c.n_layers, c.n_experts, c.inter, c.vocab, c.max_pos, c.eps
+        )
         if not h:
             raise NativeUnavailable(f"native engine rejected the geometry {c}")
         self._h = h
@@ -283,8 +295,22 @@ class NativeEngine:
                 raise NativeUnavailable("eng_set_vector failed")
             params += v.numel()
 
-        # tied lm_head: the embedding panel serves both
+        # tied lm_head: the embedding panel serves both (only the lookup with a low-rank head)
         mat(7, -1, -1, "model.embed_tokens.weight")
+        if self._lowrank_path is not None:
+            from safetensors.torch import load_file
+
+            f = load_file(str(self._lowrank_path))
+            a, b = f["lowrank_a"], f["lowrank_b"]
+            if lib.eng_set_lowrank(h, a.shape[1]) != 0:
+                raise NativeUnavailable("eng_set_lowrank failed")
+            for kind, name, q in ((9, "lowrank_b", b), (10, "lowrank_a", a)):
+                s = f[name + ".scale"].to(torch.float32).reshape(-1).contiguous()
+                q = q.contiguous()
+                if q.dtype != torch.int8 or lib.eng_set_matrix(h, kind, -1, -1, _ptr(q), _ptr(s), q.shape[0], q.shape[1]) != 0:
+                    raise NativeUnavailable(f"low-rank head {name} {tuple(q.shape)} rejected")
+                params += q.numel()
+            params -= c.vocab * c.hidden  # the dense table is only a lookup now
         if self.head2 is not None:
             n, delta, group = self.head2
             emb = get("model.embed_tokens.weight").contiguous()

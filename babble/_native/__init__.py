@@ -34,6 +34,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().with_name("engine.cpp")
+# The speculative-decoding draft model (BABBLE_NATIVE_SPEC=draft): its own library,
+# built and cached exactly like the engine (see babble/specdraft.py).
+DRAFT_SOURCE = Path(__file__).resolve().with_name("draft.cpp")
 ABI_VERSION = 4
 # -march=haswell (AVX2 + FMA + F16C) rather than -march=native: the same build
 # key then means the same instructions and the same float results on any CPU
@@ -109,9 +112,9 @@ def _compiler_id(cxx: str) -> str:
     return f"{cxx}\n{out.stdout.strip()}"
 
 
-def build_key(cxx: str) -> str:
+def build_key(cxx: str, source: Path = SOURCE) -> str:
     h = hashlib.sha256()
-    h.update(SOURCE.read_bytes())
+    h.update(source.read_bytes())
     h.update(_compiler_id(cxx).encode())
     h.update(" ".join(CXXFLAGS).encode())
     h.update(" ".join(sorted(f for f in REQUIRED_CPU_FLAGS if f in cpu_flags())).encode())
@@ -119,28 +122,29 @@ def build_key(cxx: str) -> str:
     return h.hexdigest()[:20]
 
 
-def build(*, force: bool = False) -> BuildInfo:
-    """Compile (or find) the engine library for this source/compiler/CPU."""
+def build(*, force: bool = False, source: Path = SOURCE, stem: str = "libbabble_native") -> BuildInfo:
+    """Compile (or find) the engine library (or another native source, e.g.
+    `DRAFT_SOURCE`) for this source/compiler/CPU."""
     check_cpu()
     cxx = compiler()
-    key = build_key(cxx)
+    key = build_key(cxx, source)
     root = cache_dir()
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise NativeUnavailable(f"cannot create native cache dir {root}: {exc}") from exc
-    lib = root / f"libbabble_native-{key}.so"
+    lib = root / f"{stem}-{key}.so"
     if lib.exists() and not force:
         return BuildInfo(lib, key, False, 0.0)
     with open(root / f".build-{key}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # another process may be building this very key
         if lib.exists() and not force:
             return BuildInfo(lib, key, False, 0.0)
-        tmp = root / f".libbabble_native-{key}.{os.getpid()}.tmp"
+        tmp = root / f".{stem}-{key}.{os.getpid()}.tmp"
         started = time.perf_counter()
         try:
             proc = subprocess.run(
-                [cxx, *CXXFLAGS, "-o", str(tmp), str(SOURCE)],
+                [cxx, *CXXFLAGS, "-o", str(tmp), str(source)],
                 capture_output=True,
                 text=True,
                 timeout=BUILD_TIMEOUT_S,
@@ -218,6 +222,8 @@ def _declare(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.eng_spec_step.restype = i32
     lib.eng_spec_step.argtypes = [vp, vp, vp, vp, vp]  # session, drafts, nd, out, nout
+    lib.eng_spec_step_q.restype = i32
+    lib.eng_spec_step_q.argtypes = [vp, vp, vp, vp, vp, vp, i32, vp, vp]  # session, drafts, nd, qtok, qprob, qn, qk, out, nout
     lib.eng_spec_end.restype = None
     lib.eng_spec_end.argtypes = [vp, vp, vp]  # session, counts, logprob
     lib.eng_forward_verify.restype = i32
@@ -249,6 +255,7 @@ def load(*, force_build: bool = False) -> tuple[ctypes.CDLL, BuildInfo]:
 
 __all__ = [
     "ABI_VERSION",
+    "DRAFT_SOURCE",
     "BuildInfo",
     "NativeUnavailable",
     "SampleParams",

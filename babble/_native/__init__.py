@@ -112,9 +112,9 @@ def _compiler_id(cxx: str) -> str:
     return f"{cxx}\n{out.stdout.strip()}"
 
 
-def build_key(cxx: str, source: Path = SOURCE) -> str:
+def build_key(cxx: str, source: Path | None = None) -> str:
     h = hashlib.sha256()
-    h.update(source.read_bytes())
+    h.update((source or SOURCE).read_bytes())
     h.update(_compiler_id(cxx).encode())
     h.update(" ".join(CXXFLAGS).encode())
     h.update(" ".join(sorted(f for f in REQUIRED_CPU_FLAGS if f in cpu_flags())).encode())
@@ -122,9 +122,10 @@ def build_key(cxx: str, source: Path = SOURCE) -> str:
     return h.hexdigest()[:20]
 
 
-def build(*, force: bool = False, source: Path = SOURCE, stem: str = "libbabble_native") -> BuildInfo:
+def build(*, force: bool = False, source: Path | None = None, stem: str = "libbabble_native") -> BuildInfo:
     """Compile (or find) the engine library (or another native source, e.g.
     `DRAFT_SOURCE`) for this source/compiler/CPU."""
+    source = source or SOURCE  # looked up at call time (tests point SOURCE elsewhere)
     check_cpu()
     cxx = compiler()
     key = build_key(cxx, source)

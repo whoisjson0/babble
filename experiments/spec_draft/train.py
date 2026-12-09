@@ -121,22 +121,30 @@ def load_data(path: Path):
 
 
 class Packer:
-    """Rows of `seq` tokens packed from examples. Yields (ids, tgt_class, weight, pos, doc)."""
+    """Rows of `seq` tokens packed from examples. Yields (ids, tgt_class, weight, pos, doc).
 
-    def __init__(self, toks, offs, rs, idx, seq, rng, remap, prompt_w):
-        self.toks, self.offs, self.rs, self.idx = toks, offs, rs, idx
+    ``sources``: [(toks, offs, rs, idx, weight)] -- each example is drawn from
+    a source with probability proportional to its weight (e.g. the dataset
+    and booper's own sampled replies)."""
+
+    def __init__(self, sources, seq, rng, remap, prompt_w):
+        self.src = sources
+        w = np.asarray([s[4] for s in sources], dtype=np.float64)
+        self.p = w / w.sum()
         self.seq, self.rng, self.remap, self.pw = seq, rng, remap, prompt_w
-        self.order = rng.permutation(idx)
-        self.cur = 0
+        self.order = [rng.permutation(s[3]) for s in sources]
+        self.cur = [0] * len(sources)
 
     def next_example(self):
-        if self.cur >= len(self.order):
-            self.order = self.rng.permutation(self.idx)
-            self.cur = 0
-        i = self.order[self.cur]
-        self.cur += 1
-        a, b, r = self.offs[i], self.offs[i + 1], self.rs[i]
-        x = np.asarray(self.toks[a:b], dtype=np.int64)
+        k = int(self.rng.choice(len(self.src), p=self.p)) if len(self.src) > 1 else 0
+        toks, offs, rs, idx, _ = self.src[k]
+        if self.cur[k] >= len(self.order[k]):
+            self.order[k] = self.rng.permutation(idx)
+            self.cur[k] = 0
+        i = self.order[k][self.cur[k]]
+        self.cur[k] += 1
+        a, b, r = offs[i], offs[i + 1], rs[i]
+        x = np.asarray(toks[a:b], dtype=np.int64)
         L = self.seq + 1  # tokens incl. the last target
         n = len(x)
         if n > L:
@@ -231,13 +239,17 @@ def main():
     ap.add_argument("--cfg", default="{}", help="JSON overrides for Cfg")
     ap.add_argument("--bench", type=int, default=0, help="time N steps and exit")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--init", default="", help="start from this checkpoint's weights (and head vocabulary)")
+    ap.add_argument("--data2", default="", help="second source (e.g. distill.py output)")
+    ap.add_argument("--mix", type=float, default=0.5, help="fraction of examples drawn from --data2")
     args = ap.parse_args()
 
     torch.set_num_threads(args.threads)
     torch.manual_seed(0)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    cfg = Cfg(**json.loads(args.cfg))
+    init = torch.load(args.init, map_location="cpu", weights_only=False) if args.init else None
+    cfg = Cfg(**{**(init["cfg"] if init else {}), **json.loads(args.cfg)})
     toks, offs, rs = load_data(Path(args.data))
     nex = len(rs)
     rng = np.random.default_rng(0)
@@ -255,6 +267,8 @@ def main():
     if eos not in head:
         head[-1] = eos
     head = np.sort(head)
+    if init is not None:
+        head = init["model"]["head_ids"].numpy().astype(np.int64)
     cov = cnt[head].sum() / cnt.sum()
     remap = np.full(cfg.vocab, -1, np.int64)
     remap[head] = np.arange(len(head))
@@ -262,7 +276,10 @@ def main():
 
     model = Draft(cfg, torch.from_numpy(head))
     with torch.no_grad():
-        model.emb.weight.copy_(pca_init(Path(args.booper), cfg.d))
+        if init is not None:
+            model.load_state_dict(init["model"])
+        else:
+            model.emb.weight.copy_(pca_init(Path(args.booper), cfg.d))
     nparam = sum(p.numel() for p in model.parameters())
     body = nparam - model.emb.weight.numel()
     print(f"params {nparam/1e6:.2f}M (body {body/1e6:.2f}M, head read {len(head)*cfg.d/1e6:.2f}M)", flush=True)
@@ -278,8 +295,17 @@ def main():
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
         step, tokens_seen = ck["step"], ck["tokens"]
-    tr = Packer(toks, offs, rs, tr_idx, args.seq, np.random.default_rng(1 + step), remap, args.prompt_weight)
-    va = Packer(toks, offs, rs, val_idx, args.seq, np.random.default_rng(12345), remap, args.prompt_weight)
+    sources = [(toks, offs, rs, tr_idx, 1.0 - (args.mix if args.data2 else 0.0))]
+    val_src = [(toks, offs, rs, val_idx, 1.0)]
+    if args.data2:
+        t2, o2, r2 = load_data(Path(args.data2))
+        p2 = np.random.default_rng(0).permutation(len(r2))
+        nv = min(max(200, len(r2) // 50), len(r2) // 5)
+        sources.append((t2, o2, r2, p2[nv:], args.mix))
+        val_src = [(t2, o2, r2, p2[:nv], 1.0)]  # evaluate on booper's own replies
+        print(f"data2 {len(r2)} examples (mix {args.mix}), validating on {nv} of them", flush=True)
+    tr = Packer(sources, args.seq, np.random.default_rng(1 + step), remap, args.prompt_weight)
+    va = Packer(val_src, args.seq, np.random.default_rng(12345), remap, args.prompt_weight)
     budget = args.hours * 3600
     t0 = time.time()
     # estimate total steps from measured speed after warm-up; cosine over time instead of steps
@@ -309,7 +335,8 @@ def main():
         opt.step()
         step += 1
         tokens_seen += int((doc >= 0).sum())
-        ema = float(loss) if ema is None else 0.98 * ema + 0.02 * float(loss)
+        lv = float(loss.detach())
+        ema = lv if ema is None else 0.98 * ema + 0.02 * lv
         if step % 50 == 0 or args.bench:
             msg = f"step {step} t {el/60:.1f}m tok {tokens_seen/1e6:.2f}M lr {lr:.2e} loss {ema:.4f} tok/s {tokens_seen/max(1e-9, time.time()-t0):.0f}"
             print(msg, flush=True)

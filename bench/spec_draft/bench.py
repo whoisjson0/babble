@@ -91,6 +91,7 @@ def main():
     ap.add_argument("--data", required=True)
     ap.add_argument("--prompts", type=int, default=30)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--n", type=int, default=1, help="streams per reply (live serves best-of-4)")
     ap.add_argument("--max-new", type=int, default=256)
     ap.add_argument("--long", type=int, default=1536)
     ap.add_argument("--modes", default="none,ngram1,draft-s5-t0.25")
@@ -145,10 +146,10 @@ def main():
         for j, p in enumerate(ps):
             for m in modes:
                 d, k = drafters[m]
-                kw = dict(n=1, max_new=args.max_new, sampling=LIVE, eos_id=eos, seed=100 + j)
+                kw = dict(n=args.n, max_new=args.max_new, sampling=LIVE, eos_id=eos, seed=100 + j)
                 o = eng.generate(p, **kw) if d is None else eng.spec_generate(p, drafter=d, k=k, **kw)
                 a = agg[m]
-                c = o.counts[0]
+                c = o.counts[o.best]
                 a["tokens"] += c - 1
                 a["decode_s"] += o.last_s - o.ttft_s
                 a["ttft"].append(o.ttft_s)

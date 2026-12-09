@@ -170,6 +170,25 @@ def build_data(tok, want_train: int, want_val: int, cache: Path):
     return train, val[:want_val], nr
 
 
+def pack(examples, length: int, seed: int, limit: int | None = None):
+    """Concatenate shuffled examples into `length`-token sequences (the last
+    one truncated). The teacher sees the same packed input, so distilling on
+    it is sound, and it reaches the long positions the bot serves (prompt
+    budget 1536) that single Discord conversations (median ~100 tokens) never
+    do. n_prompt = 1: every position counts as a "response" position."""
+    order = list(range(len(examples)))
+    random.Random(seed).shuffle(order)
+    out, cur = [], []
+    for i in order:
+        cur.extend(int(t) for t in examples[i][0])
+        if len(cur) >= length:
+            out.append((np.asarray(cur[:length], dtype=np.uint16), 1))
+            cur = []
+            if limit and len(out) >= limit:
+                break
+    return out
+
+
 def make_batches(examples, tokens_per_batch: int, pad: int, seed: int):
     """Length-sorted chunks under a padded-token budget, shuffled."""
     order = sorted(range(len(examples)), key=lambda i: len(examples[i][0]))
@@ -338,7 +357,10 @@ def head_local_fit(student, teacher, train, pad, args, metrics) -> None:
     step = tokens = 0
     t0 = time.time()
     epoch = 2000
-    same_body = args.kv_heads in (0, teacher.config.num_attention_heads) and args.tokens == 0 and args.attn_tokens == 0
+    same_body = (
+        args.init_from is None and args.kv_heads in (0, teacher.config.num_attention_heads)
+        and args.tokens == 0 and args.attn_tokens == 0
+    )
     while tokens < args.head_tokens:
         for ids, real, _ in make_batches(train, args.batch_tokens, pad, seed=epoch):
             lr = args.head_lr * min(1.0, (step + 1) / 10) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, step / est))))
@@ -372,6 +394,7 @@ def main() -> None:
     ap.add_argument("--name", required=True)
     ap.add_argument("--base", type=Path, default=BASE)
     ap.add_argument("--kv-heads", type=int, default=0)
+    ap.add_argument("--init-from", type=Path, default=None, help="start the student from this export (e.g. a GQA run)")
     ap.add_argument("--lowrank", type=int, default=0)
     ap.add_argument("--tokens", type=float, default=0, help="end-to-end KD: real (non-pad) training tokens")
     ap.add_argument("--attn-tokens", type=float, default=0, help="stage 1 (GQA): layer-local attention fit tokens")
@@ -385,6 +408,8 @@ def main() -> None:
     ap.add_argument("--train-examples", type=int, default=60000)
     ap.add_argument("--val-examples", type=int, default=150)
     ap.add_argument("--nr-examples", type=int, default=60)
+    ap.add_argument("--long-examples", type=int, default=10, help="packed 1536-token held-out Discord sequences")
+    ap.add_argument("--pack", type=int, default=1536, help="train on packed sequences of this length (0 = off)")
     ap.add_argument("--eval-every", type=int, default=0)
     ap.add_argument("--kd-frac", type=float, default=0.25, help="share of prompt positions distilled (response positions always are)")
     ap.add_argument("--eval-export", type=Path, default=None, help="only evaluate an existing export dir vs the base")
@@ -399,25 +424,35 @@ def main() -> None:
     pad = tok.token_to_id("<pad>")
     RUNS.mkdir(parents=True, exist_ok=True)
     train, val, nr = build_data(tok, args.train_examples, 400, RUNS / "data.npz")
+    val_all = val
     val, nr = val[: args.val_examples], nr[: args.nr_examples]
     log(f"data: {len(train)} train / {len(val)} val discord examples, {len(nr)} no_robots test")
 
+    long_val = pack(val_all, 1536, seed=1, limit=args.long_examples)
+    if args.pack:
+        train = pack(train, args.pack, seed=0)
+        log(f"packed: {len(train)} train sequences of {args.pack} tokens")
     teacher, _ = load(args.base, 0, 0)
     teacher.eval().requires_grad_(False)
 
     def full_eval(student):
-        return {"discord": evaluate(student, teacher, val, tok, pad), "no_robots": evaluate(student, teacher, nr, tok, pad)}
+        return {
+            "discord": evaluate(student, teacher, val, tok, pad),
+            "no_robots": evaluate(student, teacher, nr, tok, pad),
+            "packed1536": evaluate(student, teacher, long_val, tok, pad),
+        }
 
     if args.eval_export:
         res = full_eval(load_export(args.eval_export))
         log(json.dumps(res))
-        (args.eval_export / "eval.json").write_text(json.dumps(res, indent=1))
+        (RUNS / args.name).mkdir(parents=True, exist_ok=True)  # never write next to the model (it may be the live tree)
+        (RUNS / args.name / "eval.json").write_text(json.dumps(res, indent=1))
         return
 
     run = RUNS / args.name
     run.mkdir(parents=True, exist_ok=True)
     metrics = open(run / "metrics.jsonl", "a")
-    student, config = load(args.base, args.kv_heads)
+    student, config = load(args.init_from or args.base, args.kv_heads)
     res0 = full_eval(student.eval())
     log(f"step 0: {json.dumps(res0)}")
     metrics.write(json.dumps({"step": 0, "tokens": 0, "eval": res0}) + "\n")
@@ -443,7 +478,9 @@ def main() -> None:
         while not done:
             gen = torch.Generator().manual_seed(epoch)
             for ids, real, resp in make_batches(train, args.batch_tokens, pad, seed=epoch):
-                sel = resp | (real & (torch.rand(real.shape, generator=gen) < args.kd_frac))
+                sel = real & (torch.rand(real.shape, generator=gen) < args.kd_frac)
+                if not args.pack:
+                    sel |= resp
                 lr = args.lr * min(1.0, (step + 1) / args.warmup) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, step / est_steps))))
                 for g in opt.param_groups:
                     g["lr"] = lr

@@ -133,9 +133,15 @@ Per-variant evidence: `runs/gqa/<name>/metrics.jsonl`, `export/eval.json`,
     about 2.1x, in line with 84 → 37 MB per token.
   - TTFT at 1536 falls 828 → 650 ms (fewer K/V projections and less prefill
     attention traffic).
-  - The box was shared (another training job ran throughout), so absolute
-    numbers sit below the 23 GB/s roof. The ratios come from interleaved rounds
-    and are the reliable part.
+  - **Contention.** During the speed bench (16:57) the drafter's training had
+    finished, but one nice-19 `latent_loop` training job (~2 cores) was still
+    running. nice protects CPU time, not DRAM bandwidth, and decode is
+    bandwidth-bound. So the absolute tok/s here are depressed and noisy (the
+    single-stream base at 27 tokens measured 311 tok/s, against ~400 in
+    earlier quiet runs). All variants ran back to back, interleaved round by
+    round, under the same load, so the ratios between rows are the reliable
+    part. Before quoting absolute numbers, rerun `bench/gqa_speed.py` with
+    `ps -eo ni,pcpu,args | awk '$1==19'` empty.
 - **Pooling hurts far more than its size suggests.** Untrained, GQA-7 (pairs
   only) is at KL 2.2 nats and 46% top-1, and GQA-2 at KL 4.0 and 27%. The heads
   are not redundant.
@@ -159,6 +165,39 @@ Per-variant evidence: `runs/gqa/<name>/metrics.jsonl`, `export/eval.json`,
 - **INT8 re-quantization costs the GQA models a little.** GQA-2's Discord
   bits/char went from 1.869 (fp32, after KD) to 1.916 after export. The pooled
   and then fine-tuned K/V rows quantize less cleanly.
+
+## How much more fine-tuning? (extrapolated from the KL curves)
+
+Training KL (nats/token, on the training batches) against real tokens seen:
+
+| run | KL at 77k | ~300k | ~700k | 1.0M | local power-law slope |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GQA-7 KD stage (after the 0.6M local fit) | 0.183 | 0.144 | – | – | t^-0.17 |
+| GQA-2 KD stage (after the 1M local fit) | 0.665 | 0.424 (384k: 0.430) | – | – | t^-0.27 |
+| LR256 head fit | 1.02 | 0.321 | 0.177 | 0.152 | t^-0.40 (last 0.3M) |
+| LR512 head fit | 0.538 | 0.133 | 0.058 | 0.048 | t^-0.51 (last 0.3M) |
+
+Targets: KL ≈ 0.05 is where LR512 is now (88% top-1, which still cost QA
+16.9 → 10.7%). "Near-baseline" is taken as KL ≤ 0.02 (top-1 in the mid-90s).
+The estimates extend the local power law. They are crude: they assume a
+constant schedule (this run's cosine decay flatters the late slope) and no
+capacity floor. Treat them as ±3x at best.
+
+| run | to KL 0.05 | to KL 0.02 | at ~2k tok/s (MacBook MPS, the `sft/` figure; KD adds a teacher pass, so ~1.3x longer) |
+| --- | --- | --- | --- |
+| LR512 head | already there | ~5–6M tokens | under 1 h. Cheap: only the head trains. Worth running first. |
+| LR256 head | ~15M tokens | probably unreachable: rank 256 keeps 68% of the SVD energy, and the curve is bending toward a floor | ~2 h to 0.05 |
+| GQA-7 | ~100–150M tokens | billions by this curve, i.e. not by fine-tune alone | ~1 day to 0.05; on this box (230 tok/s) about a week |
+| GQA-2 | ~1B tokens | out of reach | not practical |
+
+So, if the user wants to spend MacBook time:
+
+- an hour on the LR512 head is cheap and likely gets it to "near-baseline";
+- a ~1-day GQA-7 KD run is the realistic bet for the 1.28x long-context win.
+
+In both cases QA should be re-checked: KL 0.05 still lost a third of QA
+accuracy, and adding QA-style prompts to the KD mix probably matters more than
+raw token count.
 
 ## What it would take
 

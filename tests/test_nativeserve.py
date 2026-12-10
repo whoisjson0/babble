@@ -61,7 +61,8 @@ def _quantize(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _write_snapshot(
-    out: Path, *, hidden: int = 64, heads: int = 4, inter: int = 96, seed: int = 1234, max_pos: int = 256
+    out: Path, *, hidden: int = 64, heads: int = 4, inter: int = 96, seed: int = 1234, max_pos: int = 256,
+    kv_heads: int | None = None,
 ) -> Path:
     from safetensors.torch import save_file
     from tokenizers import Tokenizer
@@ -76,7 +77,7 @@ def _write_snapshot(
         intermediate_size=inter,
         num_hidden_layers=2,
         num_attention_heads=heads,
-        num_key_value_heads=heads,
+        num_key_value_heads=heads if kv_heads is None else kv_heads,
         num_local_experts=3,
         num_experts_per_tok=1,
         max_position_embeddings=max_pos,
@@ -712,9 +713,9 @@ def test_config_refusals_become_native_unavailable(snapshot, tmp_path) -> None:
         (odd / f.name).symlink_to(f)
     (odd / "config.json").unlink()
     cfg = json.loads((snapshot / "config.json").read_text())
-    cfg["num_key_value_heads"] = 2
+    cfg["num_key_value_heads"] = 3
     (odd / "config.json").write_text(json.dumps(cfg))
-    with pytest.raises(NativeUnavailable, match="GQA"):
+    with pytest.raises(NativeUnavailable, match="does not divide"):
         NativeEngine(odd)
     cfg["num_key_value_heads"] = 4
     cfg["num_experts_per_tok"] = 2

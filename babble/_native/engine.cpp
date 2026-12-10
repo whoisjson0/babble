@@ -54,7 +54,7 @@
 #include <utility>
 #include <vector>
 
-#define BABBLE_NATIVE_ABI 4
+#define BABBLE_NATIVE_ABI 5
 
 namespace {
 
@@ -761,7 +761,10 @@ struct Thread {
 
 struct Engine {
   // geometry
+  // NKV key/value heads (grouped-query attention: query head h reads KV head
+  // h / G, G = NH / NKV); the fused qkv rows are [q: H | k: KVD | v: KVD].
   int H = 0, NH = 0, HD = 0, NL = 0, NE = 0, FF = 0, V = 0, QKV = 0, maxctx = 0;
+  int NKV = 0, KVD = 0, G = 1;
   float eps = 1e-5f, attn_scale = 0.125f;
 
   int nt = 1;
@@ -769,6 +772,11 @@ struct Engine {
   std::vector<Layer> L;
   float* normf = nullptr;
   Mat lm;  // tied embedding / lm_head, panel layout
+  // Low-rank head (eng_set_lowrank, LR > 0): logits = A (B x) with B [LR][H]
+  // and A [V][LR]; `lm` then only serves the embedding lookup (A[tok] B).
+  int LR = 0;
+  Mat lrb, lra;
+  float* lrz = nullptr;  // Mcap x LR: B x of the head rows
   // Two-stage head (BABBLE_NATIVE_HEAD2, opt-in): an int4 screen of the tied
   // head picks candidates, which are rescored exactly from a row-major int8
   // copy; see head2_fix.
@@ -815,10 +823,11 @@ struct Engine {
   const int* grow = nullptr; // decode: per-row stream-cache index (verify), overrides g when set
   int logits_from = 0;       // rows [logits_from, M) get logits
 
-  char* kp(int l, int h) { return Kp + ((size_t)l * NH + h) * (Pcap / 16) * kblk; }
-  char* vp(int l, int h) { return Vp + ((size_t)l * NH + h) * Pcap * vrow; }
-  char* ks(int l, int s, int h) { return Ks + (((size_t)l * Smax + s) * NH + h) * (Scap / 16) * kblk; }
-  char* vs(int l, int s, int h) { return Vs + (((size_t)l * Smax + s) * NH + h) * Scap * vrow; }
+  // h is a KV head (< NKV)
+  char* kp(int l, int h) { return Kp + ((size_t)l * NKV + h) * (Pcap / 16) * kblk; }
+  char* vp(int l, int h) { return Vp + ((size_t)l * NKV + h) * Pcap * vrow; }
+  char* ks(int l, int s, int h) { return Ks + (((size_t)l * Smax + s) * NKV + h) * (Scap / 16) * kblk; }
+  char* vs(int l, int s, int h) { return Vs + (((size_t)l * Smax + s) * NKV + h) * Scap * vrow; }
 
   // decode split-K partials: [NH][chunks][rows][HD + 2] = (max, sum, unnormalized out[HD])
   float* part = nullptr;
@@ -838,8 +847,9 @@ struct Engine {
 
   void ensure_rows(int m) {
     if (m <= Mcap) return;
-    free(x); free(xn); free(qkv); free(att); free(hbuf); free(expert); free(aq); free(asc);
+    free(x); free(xn); free(qkv); free(att); free(hbuf); free(expert); free(aq); free(asc); free(lrz);
     Mcap = m;
+    lrz = amalloc<float>((size_t)m * std::max(LR, 16));
     aq = amalloc<int8_t>((size_t)m * 2 * Kq);
     asc = amalloc<float>(m);
     x = amalloc<float>((size_t)m * H);
@@ -872,8 +882,8 @@ struct Engine {
     if (p <= Pcap) return;
     free(Kp); free(Vp);
     Pcap = p;
-    Kp = amalloc<char>((size_t)NL * NH * (p / 16) * kblk);
-    Vp = amalloc<char>((size_t)NL * NH * p * vrow);
+    Kp = amalloc<char>((size_t)NL * NKV * (p / 16) * kblk);
+    Vp = amalloc<char>((size_t)NL * NKV * p * vrow);
   }
   void ensure_streams(int s, int cap) {
     cap = (int)up16(cap);
@@ -881,17 +891,17 @@ struct Engine {
     free(Ks); free(Vs);
     Smax = std::max(s, Smax);
     Scap = std::max(cap, Scap);
-    Ks = amalloc<char>((size_t)NL * Smax * NH * (Scap / 16) * kblk);
-    Vs = amalloc<char>((size_t)NL * Smax * NH * Scap * vrow);
+    Ks = amalloc<char>((size_t)NL * Smax * NKV * (Scap / 16) * kblk);
+    Vs = amalloc<char>((size_t)NL * Smax * NKV * Scap * vrow);
   }
   // Switch the KV storage type. Drops every KV buffer (snapshots taken in
   // another type are not importable afterwards).
   void set_kv_mode(int mode);
 
-  // Packed prefix snapshot: per (layer, head), the up16(P)/16 K blocks, then
+  // Packed prefix snapshot: per (layer, KV head), the up16(P)/16 K blocks, then
   // P V rows, in the engine's KV storage type.
   size_t kv_unit(int p) const { return up16(p) / 16 * kblk + (size_t)p * vrow; }
-  size_t kv_bytes(int p) const { return (size_t)NL * NH * kv_unit(p); }
+  size_t kv_bytes(int p) const { return (size_t)NL * NKV * kv_unit(p); }
 
   // (l,h) units [lo, hi) of the snapshot <-> the prompt KV region
   void kv_export(int p, char* out, int lo, int hi) {
@@ -923,6 +933,9 @@ struct Engine {
       for (auto& m : Ly.w2) m.release();
     }
     lm.release();
+    lrb.release();
+    lra.release();
+    free(lrz);
     if (lm_screen) {
       lm_screen->release();
       delete lm_screen;
@@ -1299,11 +1312,12 @@ void attention(Engine& E, int tid, int l) {
   Thread& T = E.tl[tid];
   const int M = E.M, nt = E.nt;
   const int H = E.H, NH = E.NH, HD = E.HD, QKV = E.QKV;
+  const int NKV = E.NKV, G = E.G, KVD = E.KVD;
   const int half = HD / 2;
   const float ascale = E.attn_scale * LOG2E;  // scores in the log2 domain (exp2 softmax)
   const size_t kblk = E.kblk;
   const float* qs[QBMAX];
-  int lim[QBMAX];
+  int lim[QBMAX], qlim[QBMAX];
   if (E.decode) {
     // Flash-decoding split-K: units are (head, chunk of the shared prompt, row
     // tile) -- every row's query scores the chunk while it is hot, so the
@@ -1315,41 +1329,50 @@ void attention(Engine& E, int tid, int l) {
     // does the RoPE + cache append of all its rows in order, then attends with
     // a causal limit per row (row m sees its stream's tail [0, row_g(m)]). A
     // second pass merges the per-chunk (max, sum, out) partials.
+    // Units are per KV head: the G query heads that share it attend together
+    // (query row i = r * G + j is stream row r0 + r, query head kh * G + j), so
+    // a grouped KV block is read once for all of them.
     const int P0 = E.P;
-    const int C = (P0 + DCH - 1) / DCH, RT = (M + QBMAX - 1) / QBMAX;
+    const int RM = std::max(1, QBMAX / G);  // stream rows per unit (RM * G <= QBMAX query rows)
+    const int C = (P0 + DCH - 1) / DCH, RT = (M + RM - 1) / RM;
     std::vector<int>& run0 = T.runs;  // every thread derives the same runs
     run0.clear();
     for (int m = 0; m < M; ++m)
       if (m == 0 || E.sid[m] != E.sid[m - 1] || row_g(E, m) != row_g(E, m - 1) + 1) run0.push_back(m);
     const int nruns = (int)run0.size();
     run0.push_back(M);
-    const int npre = NH * C * RT, nunits = npre + NH * nruns;
-    // rows [r0, r0+R) (R <= QBMAX) of head h over keys [t0, t1) -> partial c
-    auto unit = [&](int h, int c, int r0, int R, const char* Kb, const char* Vb, int t0, int t1, const int* lm) {
+    const int npre = NKV * C * RT, nunits = npre + NKV * nruns;
+    // rows [r0, r0+R) (R <= RM) x the G query heads of KV head kh over keys [t0, t1) -> partial c
+    auto unit = [&](int kh, int c, int r0, int R, const char* Kb, const char* Vb, int t0, int t1, const int* lm) {
       for (int r = 0; r < R; ++r) {
         const size_t pos = (size_t)(P0 + row_g(E, r0 + r)) * half;
-        float* q = T.aq + (size_t)r * HD;
-        memcpy(q, E.qkv + (size_t)(r0 + r) * QKV + h * HD, HD * sizeof(float));
-        rope(q, E.cosT + pos, E.sinT + pos, half);
-        qs[r] = q;
+        for (int j = 0; j < G; ++j) {
+          const int i = r * G + j;
+          float* q = T.aq + (size_t)i * HD;
+          memcpy(q, E.qkv + (size_t)(r0 + r) * QKV + (kh * G + j) * HD, HD * sizeof(float));
+          rope(q, E.cosT + pos, E.sinT + pos, half);
+          qs[i] = q;
+          if (lm) qlim[i] = lm[r];  // nondecreasing in i, as attend() expects
+        }
       }
-      attn_begin(T, R, HD);
-      attend<P>(T, qs, R, lm, Kb, Vb, t0, t1, HD, ascale, kblk);
-      for (int r = 0; r < R; ++r) {
-        float* pp = E.part_at(h, c, r0 + r);
-        pp[0] = T.am[r];
-        pp[1] = T.al[r];
-        memcpy(pp + 2, T.ao + (size_t)r * HD, HD * sizeof(float));
+      const int RQ = R * G;
+      attn_begin(T, RQ, HD);
+      attend<P>(T, qs, RQ, lm ? qlim : nullptr, Kb, Vb, t0, t1, HD, ascale, kblk);
+      for (int i = 0; i < RQ; ++i) {
+        float* pp = E.part_at(kh * G + i % G, c, r0 + i / G);
+        pp[0] = T.am[i];
+        pp[1] = T.al[i];
+        memcpy(pp + 2, T.ao + (size_t)i * HD, HD * sizeof(float));
       }
     };
     std::atomic<int>& w = E.wq[2 * l];
     for (int u; (u = w.fetch_add(1, std::memory_order_relaxed)) < nunits;) {
       if (u < npre) {
-        const int h = u % NH, c = (u / NH) % C, r0 = (u / NH / C) * QBMAX;
-        unit(h, c, r0, std::min(QBMAX, M - r0), E.kp(l, h), E.vp(l, h), c * DCH, std::min(P0, c * DCH + DCH), nullptr);
+        const int h = u % NKV, c = (u / NKV) % C, r0 = (u / NKV / C) * RM;
+        unit(h, c, r0, std::min(RM, M - r0), E.kp(l, h), E.vp(l, h), c * DCH, std::min(P0, c * DCH + DCH), nullptr);
         continue;
       }
-      const int v = u - npre, run = v / NH, h = v % NH;
+      const int v = u - npre, run = v / NKV, h = v % NKV;
       const int r0 = run0[run], R = run0[run + 1] - r0;
       char* kd = E.ks(l, E.sid[r0], h);
       char* vd = E.vs(l, E.sid[r0], h);
@@ -1360,10 +1383,10 @@ void attention(Engine& E, int tid, int l) {
         memcpy(T.ak, kv, HD * sizeof(float));
         rope(T.ak, E.cosT + pos, E.sinT + pos, half);
         put_k<P>(kd, gm, T.ak, HD, kblk);
-        put_v<P>(vd, gm, kv + H, HD);
+        put_v<P>(vd, gm, kv + KVD, HD);
       }
-      for (int a0 = 0; a0 < R; a0 += QBMAX) {
-        const int ra = std::min(QBMAX, R - a0);
+      for (int a0 = 0; a0 < R; a0 += RM) {
+        const int ra = std::min(RM, R - a0);
         for (int r = 0; r < ra; ++r) lim[r] = row_g(E, r0 + a0 + r);
         unit(h, C, r0 + a0, ra, kd, vd, 0, lim[ra - 1] + 1, lim);
       }
@@ -1394,9 +1417,12 @@ void attention(Engine& E, int tid, int l) {
       int m = it / NH, h = it % NH, pos = S0 + m;
       float* q = E.qkv + (size_t)m * QKV + h * HD;
       rope(q, E.cosT + (size_t)pos * half, E.sinT + (size_t)pos * half, half);
-      rope(q + H, E.cosT + (size_t)pos * half, E.sinT + (size_t)pos * half, half);
-      put_k<P>(E.kp(l, h), pos, q + H, HD, kblk);
-      put_v<P>(E.vp(l, h), pos, q + 2 * H, HD);
+      if (h < NKV) {  // KV head h of this row
+        float* k = E.qkv + (size_t)m * QKV + H + h * HD;
+        rope(k, E.cosT + (size_t)pos * half, E.sinT + (size_t)pos * half, half);
+        put_k<P>(E.kp(l, h), pos, k, HD, kblk);
+        put_v<P>(E.vp(l, h), pos, k + KVD, HD);
+      }
     }
     E.pool.barrier();
     // Causal flash attention: units are (query block of QB rows, head), the
@@ -1414,7 +1440,7 @@ void attention(Engine& E, int tid, int l) {
         lim[r] = S0 + i0 + r;
       }
       attn_begin(T, R, HD);
-      attend<P>(T, qs, R, lim, E.kp(l, h), E.vp(l, h), 0, S0 + i0 + R, HD, ascale, kblk);
+      attend<P>(T, qs, R, lim, E.kp(l, h / G), E.vp(l, h / G), 0, S0 + i0 + R, HD, ascale, kblk);
       for (int r = 0; r < R; ++r) {
         float* out = E.att + (size_t)(i0 + r) * H + h * HD;
         const float* o = T.ao + (size_t)r * HD;
@@ -1693,8 +1719,21 @@ void forward(Engine& E, int tid) {
     T.xs[r] = xnf + (size_t)r * H;
     T.ys[r] = E.logits + (size_t)r * V;
   }
-  split(V / 16, nt, tid, lo, hi);
   q4_ok = true;  // sampled logits (prefill last row or decode) all come from the same head
+  if (E.LR > 0) {
+    // low-rank head: z = B x (LR values per row), then logits = A z
+    split(E.LR / 16, nt, tid, lo, hi);
+    for (int r = 0; r < R; ++r) T.hs[r] = E.lrz + (size_t)r * E.LR;
+    gemm(T.xs, T.hs, R, E.lrb, lo, hi, false);
+    E.pool.barrier();
+    for (int r = 0; r < R; ++r) T.xs[r] = E.lrz + (size_t)r * E.LR;
+    split(V / 16, nt, tid, lo, hi);
+    gemm(T.xs, T.ys, R, E.lra, lo, hi, false);
+    if (tid == 0) E.head2_pending = false;
+    E.pool.barrier();
+    return;
+  }
+  split(V / 16, nt, tid, lo, hi);
   if (E.head2_n > 0 && E.head2_call && E.lm_screen && R <= Q4_MAX_M) {
     // stage 1: int4 screen; stage 2 (head2_fix, per row, before sampling) rescores
     q4_xsum(T.xs, R, H, E.lm_screen->G, T.q4s);
@@ -1993,7 +2032,7 @@ void setup_decode(GenJob& J, int step) {
 void import_prefix(Engine& E, const char* in, int stored, int n, int tid) {
   if (!in || n <= 0) return;
   int lo, hi;
-  split(E.NL * E.NH, E.nt, tid, lo, hi);
+  split(E.NL * E.NKV, E.nt, tid, lo, hi);
   E.kv_import(in, stored, n, lo, hi);
   E.pool.barrier();
 }
@@ -2001,7 +2040,7 @@ void import_prefix(Engine& E, const char* in, int stored, int n, int tid) {
 void export_prefix(Engine& E, char* out, int p, int tid) {
   if (!out) return;
   int lo, hi;
-  split(E.NL * E.NH, E.nt, tid, lo, hi);
+  split(E.NL * E.NKV, E.nt, tid, lo, hi);
   E.kv_export(p, out, lo, hi);
   E.pool.barrier();
 }
@@ -2312,9 +2351,9 @@ extern "C" {
 int eng_abi_version() { return BABBLE_NATIVE_ABI; }
 
 // Returns nullptr if the geometry is outside what the kernels implement.
-void* eng_create(int nthreads, int hidden, int heads, int layers, int experts, int inter, int vocab, int maxctx,
-                 float eps) {
-  if (hidden <= 0 || heads <= 0 || hidden % heads) return nullptr;
+void* eng_create_gqa(int nthreads, int hidden, int heads, int kv_heads, int layers, int experts, int inter, int vocab,
+                     int maxctx, float eps) {
+  if (hidden <= 0 || heads <= 0 || hidden % heads || kv_heads <= 0 || heads % kv_heads) return nullptr;
   const int hd = hidden / heads;
   if (hidden % 16 || hd % 16 || inter % 16 || vocab % 16 || layers < 1 || experts < 1 || experts > MAX_NE ||
       maxctx < 16 || vocab < 2)
@@ -2323,12 +2362,15 @@ void* eng_create(int nthreads, int hidden, int heads, int layers, int experts, i
   if (const char* pf = getenv("BABBLE_W4_PF")) g_q4_pf = std::max(0, atoi(pf));
   E->H = hidden;
   E->NH = heads;
+  E->NKV = kv_heads;
+  E->G = heads / kv_heads;
+  E->KVD = kv_heads * hd;
   E->HD = hd;
   E->NL = layers;
   E->NE = experts;
   E->FF = inter;
   E->V = vocab;
-  E->QKV = 3 * hidden;
+  E->QKV = hidden + 2 * E->KVD;
   E->maxctx = maxctx;
   E->eps = eps;
   E->attn_scale = 1.0f / std::sqrt((float)hd);
@@ -2375,16 +2417,42 @@ void* eng_create(int nthreads, int hidden, int heads, int layers, int experts, i
   return E;
 }
 
+void* eng_create(int nthreads, int hidden, int heads, int layers, int experts, int inter, int vocab, int maxctx,
+                 float eps) {
+  return eng_create_gqa(nthreads, hidden, heads, heads, layers, experts, inter, vocab, maxctx, eps);
+}
+
+// Switch the tied head to the low-rank form logits = A (B x) (rank % 16 == 0),
+// before setting kinds 9 (B, rank x hidden) and 10 (A, vocab x rank). The
+// embedding lookup still reads kind 7, which should hold the product A B.
+int eng_set_lowrank(void* p, int rank) {
+  Engine* E = static_cast<Engine*>(p);
+  if (rank <= 0 || rank % 16 || E->LR) return -1;
+  E->LR = rank;
+  E->lrb.alloc(rank, E->H);
+  E->lra.alloc(E->V, rank);
+  free(E->lrz);
+  E->lrz = amalloc<float>((size_t)E->Mcap * rank);
+  return 0;
+}
+
 void eng_destroy(void* p) {
   Engine* E = static_cast<Engine*>(p);
   E->pool.stop();
   delete E;
 }
 
-// kind: 0=q 1=k 2=v 3=o 4=w1 5=w2 6=w3 7=embed/lm_head
+// kind: 0=q 1=k 2=v 3=o 4=w1 5=w2 6=w3 7=embed/lm_head 9=low-rank B 10=low-rank A
 int eng_set_matrix(void* p, int kind, int layer, int expert, const int8_t* w, const float* scale, int rows, int cols) {
   Engine* E = static_cast<Engine*>(p);
-  const int H = E->H, FF = E->FF;
+  const int H = E->H, FF = E->FF, KVD = E->KVD;
+  if (kind == 9 || kind == 10) {
+    if (!E->LR) return -2;
+    Mat& M = kind == 9 ? E->lrb : E->lra;
+    if (rows != M.N || cols != M.K) return -1;
+    for (int r = 0; r < rows; ++r) M.put_row(r, w + (size_t)r * cols, scale[r]);
+    return 0;
+  }
   if (kind != 7 && (layer < 0 || layer >= E->NL)) return -3;
   if ((kind == 4 || kind == 5 || kind == 6) && (expert < 0 || expert >= E->NE)) return -3;
   auto put = [&](Mat& M, auto dst_of) {
@@ -2393,8 +2461,8 @@ int eng_set_matrix(void* p, int kind, int layer, int expert, const int8_t* w, co
   Layer* Ly = kind != 7 ? &E->L[layer] : nullptr;
   switch (kind) {
     case 0: case 1: case 2:
-      if (rows != H || cols != H) return -1;
-      put(Ly->qkv, [&](int r) { return kind * H + r; });
+      if (rows != (kind == 0 ? H : KVD) || cols != H) return -1;
+      put(Ly->qkv, [&](int r) { return (kind == 0 ? 0 : H + (kind - 1) * KVD) + r; });
       return 0;
     case 3:
       if (rows != H || cols != H) return -1;
@@ -2447,11 +2515,12 @@ int eng_set_matrix_q4(void* p, int kind, int layer, int expert, const int8_t* q,
   Layer* Ly = kind != 7 ? &E->L[layer] : nullptr;
   Mat* M = nullptr;
   std::function<int(int)> dst;
+  const int KVD = E->KVD;
   switch (kind) {
     case 0: case 1: case 2:
-      if (rows != H || cols != H) return -1;
+      if (rows != (kind == 0 ? H : KVD) || cols != H) return -1;
       M = &Ly->qkv;
-      dst = [kind, H](int r) { return kind * H + r; };
+      dst = [kind, H, KVD](int r) { return (kind == 0 ? 0 : H + (kind - 1) * KVD) + r; };
       break;
     case 3:
       if (rows != H || cols != H) return -1;

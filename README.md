@@ -1602,6 +1602,51 @@ with spec off, because the RNG is consumed differently.
 | `BABBLE_NATIVE_SPEC_K` | `1` | Draft tokens per candidate per step. 1 measured best for best-of-4. |
 | `BABBLE_NATIVE_SPEC_TABLE` | `<model dir>/spec-ngram.pt` | n-gram table path |
 
+**Draft-model speculative decoding (opt-in, `BABBLE_NATIVE_SPEC=draft`).**
+Measured result: on the i7-4790 this ties n-gram spec on short single replies,
+loses on 1536-token prompts, and is slower than no spec at all under best-of-4.
+Keep the n-gram drafter (k=1) for live serving. Each extra verify row routes to
+its own expert, which costs more than the extra accepted tokens save; numbers
+are in the report linked below.
+Instead of the n-gram table, a small dense decoder (~3M body params plus a
+4096-token head, int8, ~4 MB of weights per draft token) proposes up to
+`BABBLE_NATIVE_SPEC_K` tokens per candidate. It runs in its own native library
+(`babble/_native/draft.cpp`, built and cached like the engine) and is driven
+from `babble/specdraft.py`. The two proposal modes are both exact:
+
+- **Sampled** (default when sampling): each draft is drawn from the draft
+  model's own logits, warped like the target's sampler (repetition penalty,
+  no-repeat-ngram, temperature, top-k, top-p). The engine keeps it with
+  probability min(1, p/q) and otherwise draws from norm(max(0, p - q))
+  (`eng_spec_step_q`). A one-hot draft is accepted with probability p(d), so
+  its acceptance is capped by how peaked the target is. A sampled draft is
+  only limited by how far q is from p.
+- **Argmax** (`BABBLE_NATIVE_SPEC_SAMPLED=0`, and always for greedy): the
+  draft proposes its top token through the same path as the n-gram drafts.
+
+Adaptive k: a candidate stops drafting once the running product of its drafts'
+proposal probabilities drops below `BABBLE_NATIVE_SPEC_TAU`. The draft only
+sees a window of the transcript: it prefills the last
+`BABBLE_NATIVE_SPEC_WINDOW` prompt tokens, and re-prefills its tail when the
+window fills. It shares booper's tokenizer and is trained on the public
+Discord-Dialogues data in the served prompt layout, then fine-tuned on
+booper's own sampled replies to those prompts
+(`experiments/spec_draft/{prep,train,distill,export}.py`). Never train it on
+the consented corpus. Weights are a derived artifact and are not in git. A
+missing or unusable draft leaves spec off, and `model.load` logs why.
+
+| env | default | meaning |
+| --- | --- | --- |
+| `BABBLE_NATIVE_SPEC` | off | `draft` turns draft-model speculative decoding on |
+| `BABBLE_NATIVE_SPEC_DRAFT` | `<model dir>/spec-draft` | directory with `draft.safetensors` + `draft.json` |
+| `BABBLE_NATIVE_SPEC_K` | `4` (draft mode) | most draft tokens per candidate per step |
+| `BABBLE_NATIVE_SPEC_TAU` | `0` | adaptive-k stop threshold (0: always draft k) |
+| `BABBLE_NATIVE_SPEC_THREADS` | `2` | the draft model's own threads (at most the engine's) |
+| `BABBLE_NATIVE_SPEC_SAMPLED` | `1` | `0`: argmax drafts instead of sampled ones |
+| `BABBLE_NATIVE_SPEC_WINDOW` | `64` | trailing prompt tokens the draft prefills |
+
+Gates and measurements: `docs/reports/SPEC_DRAFT_2026-12-09.md`.
+
 Gates and measurements: `docs/reports/NATIVE_RUNTIME_2026-09-26.md`. To
 switch, set `BABBLE_HF_RUNTIME=native` in the env file and restart; the first
 start compiles. To roll back, set the variable to `lean` or `transformers`.

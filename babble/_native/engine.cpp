@@ -2211,6 +2211,12 @@ struct SpecJob {
   const int32_t* drafts = nullptr;
   int32_t* out = nullptr;
   int32_t* nout = nullptr;
+  // sampled drafts (eng_spec_step_q): proposal q per draft position, sparse,
+  // [ns][kmax][qk] tokens / probabilities, qn [ns][kmax] entries (0 = one-hot)
+  const int32_t* qtok = nullptr;
+  const float* qprob = nullptr;
+  const int32_t* qn = nullptr;
+  int qk = 0;
   // begin
   const int32_t* prompt = nullptr;
   int start = 0, kv_in_len = 0;
@@ -2260,7 +2266,41 @@ void spec_accept(SpecJob& J, int a, Thread& T) {
         long pick = -1;
         long skip = -1;
         double zdraw = zk;
-        if (i < nd) {
+        const int nq = (i < nd && J.qn) ? J.qn[(size_t)s * J.kmax + i] : 0;
+        if (nq > 0) {
+          // draft sampled from q: keep it with probability min(1, p/q), else
+          // draw from the residual norm(max(0, p - q)) (Leviathan et al. 2023)
+          const size_t qo = ((size_t)s * J.kmax + i) * J.qk;
+          const int32_t* qt = J.qtok + qo;
+          const float* qp = J.qprob + qo;
+          auto qof = [&](int tok) -> double {
+            for (int t = 0; t < nq; ++t)
+              if (qt[t] == tok) return qp[t];
+            return 0.0;
+          };
+          const long j = find_survivor(T, first, d[i]);
+          const double qx = qof(d[i]);
+          const double px = j >= 0 ? p[j] / zk : 0.0;
+          if (j >= 0 && qx > 0 && S.rng.uniform() * qx < px) {
+            pick = j;
+          } else {
+            double R = 0;
+            for (size_t jj = first; jj < sv.size(); ++jj) R += std::max(0.0, p[jj] / zk - qof(sv[jj].second));
+            if (R > 0) {
+              const double u = S.rng.uniform() * R;
+              double acc = 0;
+              for (size_t jj = first; jj < sv.size(); ++jj) {
+                const double r = std::max(0.0, p[jj] / zk - qof(sv[jj].second));
+                if (r <= 0) continue;
+                pick = (long)jj;
+                acc += r;
+                if (u < acc) break;
+              }
+            }
+            // R == 0: p <= q on p's whole support, i.e. p == q up to rounding, and a
+            // rejection had probability ~0: fall through to a plain draw from p
+          }
+        } else if (i < nd) {
           long j = find_survivor(T, first, d[i]);
           if (j >= 0) {
             const double pd = p[j];
@@ -2719,7 +2759,7 @@ void* eng_spec_begin(void* p, const int32_t* prompt, int T, int start, const voi
 // receives the tokens emitted this step, nout [ns] their number (0 for a
 // stream that had already finished). Returns the number of streams still
 // generating, or < 0 on bad arguments.
-int eng_spec_step(void* job, const int32_t* drafts, const int32_t* nd, int32_t* out, int32_t* nout) {
+static int spec_step_impl(void* job, const int32_t* drafts, const int32_t* nd, int32_t* out, int32_t* nout) {
   SpecJob& J = *static_cast<SpecJob*>(job);
   Engine& E = *J.E;
   for (int s = 0; s < J.ns; ++s) nout[s] = 0;
@@ -2762,6 +2802,36 @@ int eng_spec_step(void* job, const int32_t* drafts, const int32_t* nd, int32_t* 
     if (J.st[s].active) still.push_back(s);
   J.active.swap(still);
   return (int)J.active.size();
+}
+
+int eng_spec_step(void* job, const int32_t* drafts, const int32_t* nd, int32_t* out, int32_t* nout) {
+  SpecJob& J = *static_cast<SpecJob*>(job);
+  J.qtok = nullptr;
+  J.qprob = nullptr;
+  J.qn = nullptr;
+  J.qk = 0;
+  return spec_step_impl(job, drafts, nd, out, nout);
+}
+
+// eng_spec_step with sampled drafts: draft i of stream s was drawn from the
+// proposal q given sparsely as qtok/qprob [ns][kmax][qk] (qn [ns][kmax]
+// entries, summing to 1). It is accepted with probability min(1, p/q) and on
+// rejection the token is drawn from norm(max(0, p - q)): every emitted token
+// is still distributed exactly as in eng_generate. A position with qn == 0 is
+// treated as a one-hot draft (eng_spec_step); greedy sessions ignore q.
+int eng_spec_step_q(void* job, const int32_t* drafts, const int32_t* nd, const int32_t* qtok, const float* qprob,
+                    const int32_t* qn, int qk, int32_t* out, int32_t* nout) {
+  SpecJob& J = *static_cast<SpecJob*>(job);
+  if (qk < 1 || !qtok || !qprob || !qn) return -3;
+  J.qtok = qtok;
+  J.qprob = qprob;
+  J.qn = qn;
+  J.qk = qk;
+  const int rc = spec_step_impl(job, drafts, nd, out, nout);
+  J.qtok = nullptr;
+  J.qprob = nullptr;
+  J.qn = nullptr;
+  return rc;
 }
 
 // Ends the session: counts [ns] (tokens emitted, eos included), logprob [ns]

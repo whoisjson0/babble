@@ -28,7 +28,8 @@ tokens. ``fp32`` is the original full-precision cache; ``fp16`` (K and V IEEE
 half) is kept for comparison only -- its K rounding moves some long-context
 logits by ~1 (see docs/reports/NATIVE_KV_2026-09-30.md).
 
-Speculative decoding (opt-in, ``BABBLE_NATIVE_SPEC=1``): `NgramDrafter`
+Speculative decoding (opt-in, ``BABBLE_NATIVE_SPEC=1``, or ``=draft`` for a
+small draft model -- see `babble.specdraft`): `NgramDrafter`
 proposes up to ``BABBLE_NATIVE_SPEC_K`` tokens per stream from a static n-gram
 table (``BABBLE_NATIVE_SPEC_TABLE``, default ``<model dir>/spec-ngram.pt``;
 build it with ``bench/extreme/spec_ngram.py``); the engine verifies all
@@ -504,40 +505,8 @@ class NativeEngine:
         counts = torch.empty(n, dtype=torch.int32)
         lp = torch.empty(n, dtype=torch.float64)
         try:
-            toks = [[t] for t in first.tolist()]
-            done = [(stop_at_eos and t[0] == eos_id) or max_new <= 1 for t in toks]
-            state = drafter.begin(ids, n)
-            kk = max(1, k)
-            # plain ctypes buffers: per-step marshalling is on the critical path
-            drafts = (ctypes.c_int32 * (n * kk))()
-            nd = (ctypes.c_int32 * n)()
-            out = (ctypes.c_int32 * (n * (kk + 1)))()
-            nout = (ctypes.c_int32 * n)()
-            for s in range(n):
-                drafter.push(state, s, toks[s])
-            t_last = time.perf_counter()
-            live = [s for s in range(n) if not done[s]]
-            draft = drafter.draft
-            while live:
-                for s in live:
-                    d = draft(state, s, min(k, max_new - len(toks[s]) - 1)) if k else ()
-                    nd[s] = len(d)
-                    if d:
-                        drafts[s * kk : s * kk + len(d)] = d
-                remaining = lib.eng_spec_step(job, drafts, nd, out, nout)
-                if remaining < 0:
-                    raise HFServeError(f"native engine rejected a spec step (rc={remaining})")
-                t_last = time.perf_counter()
-                for s in live:
-                    m = nout[s]
-                    new = out[s * (kk + 1) : s * (kk + 1) + m]
-                    toks[s].extend(new)
-                    drafter.push(state, s, new)
-                    if (stop_at_eos and new[-1] == eos_id) or len(toks[s]) >= max_new:
-                        done[s] = True
-                live = [s for s in live if not done[s]]
-                if len(live) != remaining:
-                    raise HFServeError(f"spec bookkeeping diverged from the engine ({len(live)} != {remaining})")
+            loop = self._spec_native if getattr(drafter, "native", False) else self._spec_python
+            toks, t_last = loop(job, drafter, ids, n, first.tolist(), max_new, k, sp, seed, stop_at_eos, eos_id)
         finally:
             lib.eng_spec_end(job, _ptr(counts), _ptr(lp))
         t_end = time.perf_counter()
@@ -555,6 +524,90 @@ class NativeEngine:
             total_s=t_end - t_enter,
             last_s=t_last - t_enter,
         )
+
+    def _spec_python(self, job, drafter, ids, n, first, max_new, k, sp, seed, stop_at_eos, eos_id):
+        """Spec rounds with a Python drafter (`NgramDrafter`)."""
+        lib = self.lib
+        toks = [[t] for t in first]
+        done = [(stop_at_eos and t[0] == eos_id) or max_new <= 1 for t in toks]
+        state = drafter.begin(ids, n)
+        kk = max(1, k)
+        # plain ctypes buffers: per-step marshalling is on the critical path
+        drafts = (ctypes.c_int32 * (n * kk))()
+        nd = (ctypes.c_int32 * n)()
+        out = (ctypes.c_int32 * (n * (kk + 1)))()
+        nout = (ctypes.c_int32 * n)()
+        for s in range(n):
+            drafter.push(state, s, toks[s])
+        t_last = time.perf_counter()
+        live = [s for s in range(n) if not done[s]]
+        draft = drafter.draft
+        while live:
+            for s in live:
+                d = draft(state, s, min(k, max_new - len(toks[s]) - 1)) if k else ()
+                nd[s] = len(d)
+                if d:
+                    drafts[s * kk : s * kk + len(d)] = d
+            remaining = lib.eng_spec_step(job, drafts, nd, out, nout)
+            if remaining < 0:
+                raise HFServeError(f"native engine rejected a spec step (rc={remaining})")
+            t_last = time.perf_counter()
+            for s in live:
+                m = nout[s]
+                new = out[s * (kk + 1) : s * (kk + 1) + m]
+                toks[s].extend(new)
+                drafter.push(state, s, new)
+                if (stop_at_eos and new[-1] == eos_id) or len(toks[s]) >= max_new:
+                    done[s] = True
+            live = [s for s in live if not done[s]]
+            if len(live) != remaining:
+                raise HFServeError(f"spec bookkeeping diverged from the engine ({len(live)} != {remaining})")
+        return toks, t_last
+
+    def _spec_native(self, job, drafter, ids, n, first, max_new, k, sp, seed, stop_at_eos, eos_id):
+        """Spec rounds with a natively-run drafter (`specdraft.ModelDrafter`):
+        one draft call and one verify call per round, buffers shared in place."""
+        lib = self.lib
+        kk = max(1, k)
+        toks = [[t] for t in first]
+        done = [(stop_at_eos and t[0] == eos_id) or max_new <= 1 for t in toks]
+        drafter.begin(ids, n, seed)
+        for s in range(n):
+            drafter.push(s, toks[s])
+        bufs = drafter.buffers(n, kk)
+        _streams, _caps, drafts, nd, qtok, qprob, qn = bufs
+        out = (ctypes.c_int32 * (n * (kk + 1)))()
+        nout = (ctypes.c_int32 * n)()
+        t_last = time.perf_counter()
+        live = [s for s in range(n) if not done[s]]
+        record = drafter.record
+        while live:
+            caps = [max(0, min(kk, max_new - len(toks[s]) - 1)) for s in live]
+            sampled = drafter.round(bufs, live, caps, kk, sp)
+            if sampled:
+                remaining = lib.eng_spec_step_q(job, drafts, nd, qtok, qprob, qn, drafter.qk, out, nout)
+            else:
+                remaining = lib.eng_spec_step(job, drafts, nd, out, nout)
+            if remaining < 0:
+                raise HFServeError(f"native engine rejected a spec step (rc={remaining})")
+            t_last = time.perf_counter()
+            for s in live:
+                m = nout[s]
+                o = s * (kk + 1)
+                new = out[o : o + m]
+                toks[s].extend(new)
+                d = nd[s]
+                acc = 0
+                while acc < d and acc < m and new[acc] == drafts[s * kk + acc]:
+                    acc += 1
+                record(d, acc, m)
+                drafter.push(s, (ctypes.c_int32 * m).from_buffer(out, o * 4), m)
+                if (stop_at_eos and new[-1] == eos_id) or len(toks[s]) >= max_new:
+                    done[s] = True
+            live = [s for s in live if not done[s]]
+            if len(live) != remaining:
+                raise HFServeError(f"spec bookkeeping diverged from the engine ({len(live)} != {remaining})")
+        return toks, t_last
 
     def warp_probs(self, logits: torch.Tensor, hist: list[int], sampling: SamplingConfig) -> torch.Tensor:
         """The engine sampler's post-warp distribution (test probe)."""
@@ -969,6 +1022,8 @@ class NativeGenerator(LeanGenerator):
 
         from .leanserve import _flag
 
+        if os.environ.get("BABBLE_NATIVE_SPEC", "").strip().lower() == "draft":
+            return self._load_draft_spec(model_dir)
         if not _flag("BABBLE_NATIVE_SPEC"):
             return None, 0, "off"
         try:
@@ -986,6 +1041,46 @@ class NativeGenerator(LeanGenerator):
             return None, 0, f"off (n-gram table vocab {vocab} != model vocab {self.engine.cfg.vocab})"
         nrn = int(self.settings.no_repeat_ngram_size or 0)
         return NgramDrafter(tables, vocab=vocab, no_repeat_ngram=nrn), k, f"on k={k} table={path}"
+
+    def _load_draft_spec(self, model_dir: Path):
+        """`BABBLE_NATIVE_SPEC=draft`: draft-model speculative decoding.
+
+        The draft directory (``draft.safetensors`` + ``draft.json``) comes from
+        `BABBLE_NATIVE_SPEC_DRAFT` or ``<model dir>/spec-draft``.
+        `BABBLE_NATIVE_SPEC_K` is the most drafts per step (default 4),
+        `BABBLE_NATIVE_SPEC_TAU` the adaptive-k stop threshold on the running
+        product of proposal probabilities (default 0 = always k),
+        `BABBLE_NATIVE_SPEC_THREADS` the draft's own thread count (default 2), and
+        `BABBLE_NATIVE_SPEC_SAMPLED=0` proposes argmax drafts instead of
+        sampling them from the draft's warped distribution, and
+        `BABBLE_NATIVE_SPEC_WINDOW` is how many trailing prompt tokens the
+        draft prefills (default 64; 0 = the model's own window). A missing or
+        unusable draft leaves spec off (logged), never serving down."""
+        import os
+
+        def num(name, default, cast):
+            try:
+                return cast(os.environ.get(name, "").strip() or default)
+            except ValueError:
+                return cast(default)
+
+        k = max(1, min(16, num("BABBLE_NATIVE_SPEC_K", 4, int)))
+        tau = max(0.0, num("BABBLE_NATIVE_SPEC_TAU", 0.0, float))
+        window = max(0, num("BABBLE_NATIVE_SPEC_WINDOW", 64, int))
+        threads = max(1, min(self.engine.threads, num("BABBLE_NATIVE_SPEC_THREADS", 2, int)))
+        sampled = os.environ.get("BABBLE_NATIVE_SPEC_SAMPLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+        path = Path(os.environ.get("BABBLE_NATIVE_SPEC_DRAFT", "").strip() or (model_dir / "spec-draft"))
+        if not (path / "draft.json").is_file():
+            return None, 0, f"off (no draft model at {path})"
+        try:
+            from .specdraft import load_drafter
+
+            drafter = load_drafter(path, threads=threads, vocab=self.engine.cfg.vocab, sampled=sampled, tau=tau,
+                                    window=window)
+        except Exception as exc:  # a bad draft must not take serving down
+            return None, 0, f"off (unusable draft model {path}: {type(exc).__name__}: {exc})"
+        mode = "sampled" if sampled else "argmax"
+        return drafter, k, f"draft k<={k} tau={tau} window={window} threads={threads} {mode} model={path}"
 
     def benchmark_metadata(self) -> dict[str, object]:
         opts = [
@@ -1007,7 +1102,8 @@ class NativeGenerator(LeanGenerator):
             dtype = f"int8/fp32 + int4 g{self.engine.w4[1]} decode (QUALITY TRADE)"
             opts.append("int4 decode weights (BABBLE_NATIVE_W4, lossy)")
         if self.drafter is not None:
-            opts.append(f"speculative decoding (n-gram drafts, k={self.spec_k})")
+            kind = "draft model" if getattr(self.drafter, "native", False) else "n-gram"
+            opts.append(f"speculative decoding ({kind} drafts, k={self.spec_k})")
         return {
             "model": self.model_id,
             "params": self.param_count,

@@ -59,7 +59,7 @@ sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != Path(__file__)
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "sft"))
 
-BASE = Path.home() / "babble-live/artifacts/hf-booper-surgery-L0123-k1.0"
+BASE = Path(os.environ.get("BOOPER_BASE", Path.home() / "babble-live/artifacts/hf-booper-surgery-L0123-k1.0"))
 RUNS = ROOT / "runs" / "gqa"
 LOWRANK_FILE = "lowrank-head.safetensors"
 
@@ -102,7 +102,7 @@ class LowRankHead(nn.Module):
 
     def __init__(self, weight: torch.Tensor, rank: int):
         super().__init__()
-        u, s, vh = torch.linalg.svd(weight.to(torch.float64), full_matrices=False)
+        u, s, vh = torch.linalg.svd(weight.detach().cpu().to(torch.float64), full_matrices=False)  # no float64 on MPS
         self.a = nn.Parameter((u[:, :rank] * s[:rank]).to(torch.float32).contiguous())
         self.b = nn.Parameter(vh[:rank].to(torch.float32).contiguous())
         kept = float((s[:rank] ** 2).sum() / (s**2).sum())
@@ -223,7 +223,9 @@ def make_batches(examples, tokens_per_batch: int, pad: int, seed: int):
 @torch.no_grad()
 def evaluate(student, teacher, examples, tok, pad, tokens_per_batch=8192):
     nll = chars = agree = n = kl = 0.0
+    dev = next(student.parameters()).device
     for ids, real, resp in make_batches(examples, tokens_per_batch, pad, seed=0):
+        ids, real, resp = ids.to(dev), real.to(dev), resp.to(dev)
         s = logits_of(student, ids, resp).float()
         t = logits_of(teacher, ids, resp).float()
         tgt = ids[:, 1:][resp[:, :-1]]
@@ -363,6 +365,7 @@ def head_local_fit(student, teacher, train, pad, args, metrics) -> None:
     )
     while tokens < args.head_tokens:
         for ids, real, _ in make_batches(train, args.batch_tokens, pad, seed=epoch):
+            ids, real = ids.to(args.device), real.to(args.device)
             lr = args.head_lr * min(1.0, (step + 1) / 10) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, step / est))))
             for g in opt.param_groups:
                 g["lr"] = lr
@@ -412,6 +415,8 @@ def main() -> None:
     ap.add_argument("--pack", type=int, default=1536, help="train on packed sequences of this length (0 = off)")
     ap.add_argument("--eval-every", type=int, default=0)
     ap.add_argument("--kd-frac", type=float, default=0.25, help="share of prompt positions distilled (response positions always are)")
+    ap.add_argument("--device", default="cpu", help="cpu, or mps (Apple GPU) / cuda; the export is always written from CPU")
+    ap.add_argument("--extra-data", type=Path, nargs="*", default=[], help="npz files whose `train` examples are added before packing (e.g. experiments/lr_head_data.py)")
     ap.add_argument("--eval-export", type=Path, default=None, help="only evaluate an existing export dir vs the base")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
@@ -429,11 +434,15 @@ def main() -> None:
     log(f"data: {len(train)} train / {len(val)} val discord examples, {len(nr)} no_robots test")
 
     long_val = pack(val_all, 1536, seed=1, limit=args.long_examples)
+    for extra in args.extra_data:
+        more = list(np.load(extra, allow_pickle=True)["train"])
+        train = train + more
+        log(f"extra data: {extra} +{len(more)} examples")
     if args.pack:
         train = pack(train, args.pack, seed=0)
         log(f"packed: {len(train)} train sequences of {args.pack} tokens")
     teacher, _ = load(args.base, 0, 0)
-    teacher.eval().requires_grad_(False)
+    teacher.eval().requires_grad_(False).to(args.device)
 
     def full_eval(student):
         return {
@@ -443,7 +452,7 @@ def main() -> None:
         }
 
     if args.eval_export:
-        res = full_eval(load_export(args.eval_export))
+        res = full_eval(load_export(args.eval_export).to(args.device))
         log(json.dumps(res))
         (RUNS / args.name).mkdir(parents=True, exist_ok=True)  # never write next to the model (it may be the live tree)
         (RUNS / args.name / "eval.json").write_text(json.dumps(res, indent=1))
@@ -453,6 +462,7 @@ def main() -> None:
     run.mkdir(parents=True, exist_ok=True)
     metrics = open(run / "metrics.jsonl", "a")
     student, config = load(args.init_from or args.base, args.kv_heads)
+    student.to(args.device)
     res0 = full_eval(student.eval())
     log(f"step 0: {json.dumps(res0)}")
     metrics.write(json.dumps({"step": 0, "tokens": 0, "eval": res0}) + "\n")
@@ -517,13 +527,14 @@ def main() -> None:
         metrics.flush()
     if args.lowrank:
         untie_lowrank(student, config, args.lowrank)
+        student.to(args.device)
         if args.head_tokens:
             head_local_fit(student, teacher, train, pad, args, metrics)
         student.eval()
 
     out = run / "export"
-    export(student, config, out)
-    res = full_eval(load_export(out))
+    export(student.cpu(), config, out)
+    res = full_eval(load_export(out).to(args.device))
     log(f"export eval: {json.dumps(res)}")
     (out / "eval.json").write_text(json.dumps({"step0": res0, "export": res, "args": vars(args) | {"base": str(args.base)}}, indent=1, default=str))
 

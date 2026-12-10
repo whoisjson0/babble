@@ -61,7 +61,7 @@ def args_for(data, out, *extra):
         "--seq-len", "64", "--micro-batch", "2", "--grad-accum", "2", "--warmup", "3", "--lr", "1e-3",
         "--p1-tokens", "1024", "--p2-tokens", "512", "--p3-tokens", "512", "--p4-tokens", "1024",
         "--eval-every", "4", "--eval-seqs", "2", "--sample-every", "6", "--max-new-tokens", "5",
-        "--no-report", "--log-every", "1", "--moments-dtype", "float32", "--keep-coverage", "0.97", *extra,
+        "--no-report", "--log-every", "1", "--keep-coverage", "0.97", *extra,
     ])
 
 
@@ -203,12 +203,12 @@ def test_checkpoint_atomic_retention_and_corruption(tmp_path):
         U.write_checkpoint(root, step, [("a", torch.full((3,), float(step)), "float32"), ("m", torch.ones(2), "bfloat16")], {"step": step}, keep)
     assert [p.name for p in U.list_checkpoints(root)] == ["step_00000002", "step_00000003"]
     (root / "step_00000009.tmp").mkdir()  # an interrupted write is ignored
-    p, meta, t, k = U.load_latest(root)
+    meta, t, k = U.read_checkpoint(U.load_latest(root).path)
     assert meta["step"] == 3 and torch.equal(t["a"], torch.full((3,), 3.0)) and t["m"].dtype == torch.bfloat16
     with open(root / "step_00000003" / "state.bin", "r+b") as f:
         f.seek(-2, 2)
         f.write(b"\xff\xff")
-    p, meta, t, k = U.load_latest(root)
+    meta, t, k = U.read_checkpoint(U.load_latest(root).path)
     assert meta["step"] == 2
 
 
@@ -238,7 +238,7 @@ def test_full_run_curriculum_samples_export(data, tmp_path):
     assert hf.get_output_embeddings().weight.data_ptr() == hf.get_input_embeddings().weight.data_ptr()
     # export reproduces the trained network on the kept rows
     trained = U.Booper(factory({"seed": 1234}), keep)
-    _, m, t, _ = U.load_latest(out / "ckpt")
+    m, t, _ = U.read_checkpoint(U.load_latest(out / "ckpt").path)
     for n, p in trained.named_parameters():
         p.data.copy_(t[f"param/{n}"])
     ids = torch.tensor([[5, 6, 7, 8]])
@@ -251,25 +251,27 @@ def test_full_run_curriculum_samples_export(data, tmp_path):
 def test_rehearsal_draws_from_earlier_phases(data, tmp_path):
     out = tmp_path / "run"
     U.run(args_for(data, out, "--rehearsal", "0.5", "--sample-every", "0"), model_factory=factory, tokenizer=FakeTok())
-    _, meta, _, _ = U.load_latest(out / "ckpt")
+    meta = U.load_latest(out / "ckpt").meta
     moved = [k for k, s in meta["streams"].items() if k.startswith("r") and (s["win_pos"] or s["shard_pos"] or s["epoch"])]
     assert moved
 
 
-def test_resume_is_exact(data, tmp_path):
+@pytest.mark.parametrize("optimizer", ["adamw-bf16", "adafactor", "adamw"])
+def test_resume_is_exact(data, tmp_path, optimizer):
     a, b = tmp_path / "a", tmp_path / "b"
-    run(data, a, "--sample-every", "0")
-    r = run(data, b, "--sample-every", "0", "--stop-after-steps", "5")
+    o = ("--sample-every", "0", "--optimizer", optimizer)
+    run(data, a, *o)
+    r = run(data, b, *o, "--stop-after-steps", "5")
     assert r["stopped"] == "stop_after_steps"
     with pytest.raises(SystemExit):
-        run(data, b, "--sample-every", "0")  # refuses to clobber a run without --resume
-    run(data, b, "--sample-every", "0", "--resume", "--stop-after-steps", "4")
-    run(data, b, "--sample-every", "0", "--resume")
-    _, ma, ta, _ = U.load_latest(a / "ckpt")
-    _, mb, tb, _ = U.load_latest(b / "ckpt")
+        run(data, b, *o)  # refuses to clobber a run without --resume
+    run(data, b, *o, "--resume", "--stop-after-steps", "4")
+    run(data, b, *o, "--resume")
+    ma, ta, _ = U.read_checkpoint(U.load_latest(a / "ckpt").path)
+    mb, tb, _ = U.read_checkpoint(U.load_latest(b / "ckpt").path)
     assert ma["step"] == mb["step"] and ma["streams"] == mb["streams"]
     for k in ta:
-        if k.startswith(("param/", "exp_avg")):
+        if k.startswith(("param/", "opt/")):
             assert torch.equal(ta[k], tb[k]), k
     la = [r["loss"] for r in map(json.loads, (a / "metrics.jsonl").read_text().splitlines()) if "loss" in r and "val" not in r]
     lb = [r["loss"] for r in map(json.loads, (b / "metrics.jsonl").read_text().splitlines()) if "loss" in r and "val" not in r]
@@ -306,3 +308,96 @@ def test_sigterm_checkpoints_and_exits(data, tmp_path):
     assert len(ck) == 1
     meta = json.loads((ck[0] / "meta.json").read_text())
     assert meta["reason"] == "SIGTERM" and (ck[0] / "keep_ids.npy").exists()
+
+
+def test_adamw_bf16_tracks_torch_adamw():
+    torch.manual_seed(0)
+    w0 = torch.randn(64, 32)
+    x, y = torch.randn(256, 32), torch.randn(256, 64)
+    ws = []
+    for cls in (U.AdamWBf16, torch.optim.AdamW):
+        w = torch.nn.Parameter(w0.clone())
+        opt = cls([{"params": [w], "weight_decay": 0.1}], lr=1e-2, betas=(0.9, 0.95), eps=1e-8)
+        for _ in range(50):
+            ((x @ w.t() - y) ** 2).mean().backward()
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+        ws.append(w.detach())
+    assert U.AdamWBf16([torch.nn.Parameter(torch.zeros(2, 2))]).state_dict() is not None
+    rel = (ws[0] - ws[1]).norm() / (ws[1] - w0).norm()
+    assert rel < 0.02, rel
+
+
+def test_npz_memmap_matches_np_load(tmp_path):
+    t = np.arange(1000, dtype=np.uint32)
+    m = (t % 3 == 0).astype(np.uint8)
+    np.savez(tmp_path / "a.npz", tokens=t, mask=m, doc_starts=np.array([0, 10], dtype=np.int64))
+    np.savez_compressed(tmp_path / "b.npz", tokens=t, mask=m, doc_starts=np.array([0, 10], dtype=np.int64))
+    for name in ("a.npz", "b.npz"):
+        for key, ref in (("tokens", t), ("mask", m)):
+            got = U.npz_memmap(tmp_path / name, key)
+            assert got.dtype == ref.dtype and np.array_equal(got, ref)
+    assert isinstance(U.npz_memmap(tmp_path / "a.npz", "tokens"), np.memmap)
+
+
+def test_phys_footprint_reports_bytes():
+    cur, peak = U.phys_footprint()
+    assert 10e6 < cur <= peak * 1.01 + 1
+
+
+def test_footprint_guard_checkpoints_and_stops(data, tmp_path):
+    out = tmp_path / "run"
+    r = run(data, out, "--sample-every", "0", "--max-footprint-gb", "0.001")
+    assert r["stopped"] == "footprint" and r["step"] == 0
+    meta = U.load_latest(out / "ckpt").meta
+    assert meta["reason"] == "footprint" and meta["optimizer"] == "adamw-bf16"
+    run(data, out, "--sample-every", "0", "--resume", "--max-footprint-gb", "0", "--stop-after-steps", "2")
+    assert U.load_latest(out / "ckpt").meta["step"] == 2
+
+
+def test_checkpoint_has_bf16_moments(data, tmp_path):
+    out = tmp_path / "run"
+    run(data, out, "--sample-every", "0", "--stop-after-steps", "2", "--optimizer", "adamw-bf16")
+    r = U.load_latest(out / "ckpt")
+    moments = [n for n in r.names() if n.startswith("opt/exp_avg")]
+    assert moments and all(r.header[n]["dtype"] == "bfloat16" for n in moments)
+    assert all(r.header[n]["dtype"] == "float32" for n in r.names() if n.startswith("param/"))
+
+
+def test_resumes_first_format_checkpoint(data, tmp_path):
+    """Checkpoints from d78be11 stored bf16 moments as exp_avg/<name>, exp_avg_sq/<name>."""
+    out = tmp_path / "run"
+    run(data, out, "--sample-every", "0", "--stop-after-steps", "3")
+    r = U.load_latest(out / "ckpt")
+    meta = dict(r.meta)
+    ts = []
+    for n in r.names():
+        t = r.get(n)
+        if n.startswith("opt/exp_avg"):
+            k, pn = n[4:].split("/", 1)
+            ts.append((f"{k}/{pn}", t.to(torch.bfloat16), "bfloat16"))
+        elif not n.startswith("opt/"):
+            ts.append((n, t, U._DT_NAME[t.dtype]))
+    meta.pop("opt_scalars")
+    meta.pop("optimizer")
+    meta = {k: v for k, v in meta.items() if not k.startswith("payload") and k != "header_bytes"}
+    meta["opt_steps"] = meta["step"] + 1
+    import shutil
+    shutil.rmtree(out / "ckpt")
+    U.write_checkpoint(out / "ckpt", meta["step"], ts, meta, r.keep_ids)
+    run(data, out, "--sample-every", "0", "--resume", "--stop-after-steps", "2")
+    new = U.load_latest(out / "ckpt")
+    assert new.meta["step"] == 4 and {v["step"] for v in new.meta["opt_scalars"].values()} == {5}
+
+
+def test_switch_adamw_to_bf16_moments_on_resume(data, tmp_path):
+    out = tmp_path / "run"
+    run(data, out, "--sample-every", "0", "--stop-after-steps", "3", "--optimizer", "adamw")
+    run(data, out, "--sample-every", "0", "--resume", "--stop-after-steps", "2", "--optimizer", "adamw-bf16")
+    r = U.load_latest(out / "ckpt")
+    assert r.meta["step"] == 4 and r.meta["optimizer"] == "adamw-bf16"
+    assert {v["step"] for v in r.meta["opt_scalars"].values()} == {5}
+    assert all(r.header[n]["dtype"] == "bfloat16" for n in r.names() if n.startswith("opt/exp_avg"))
+    # a switch outside the Adam family is ignored on resume (like other training flags)
+    run(data, out, "--sample-every", "0", "--resume", "--stop-after-steps", "1", "--optimizer", "adafactor")
+    assert U.load_latest(out / "ckpt").meta["optimizer"] == "adamw-bf16"

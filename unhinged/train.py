@@ -28,16 +28,24 @@ Design (see also the CLI help):
   * One LR schedule over the whole run: linear warmup, cosine to 10% of peak.
   * Resume: checkpoint directories written as `step_X.tmp/` -> fsync ->
     rename, a CRC over the tensor payload, last 2 kept, older/corrupt ones
-    skipped automatically. Checkpoints hold fp32 trainable weights and bf16
-    Adam moments (~2.9 GB each); the frozen embedding tail is rebuilt from the
-    base model and verified by checksum. SIGTERM/SIGINT -> checkpoint at the
-    next optimizer-step boundary, then exit 0. A second signal aborts.
+    skipped automatically. Writes and reads stream one tensor at a time.
+    Checkpoints hold fp32 trainable weights and the optimizer state in its
+    in-memory dtype (bf16 moments by default, ~2.9 GB), so resume is exact;
+    the frozen embedding tail is rebuilt from the base model and verified by
+    checksum. SIGTERM/SIGINT -> checkpoint at the next optimizer-step
+    boundary, then exit 0. A second signal aborts.
+  * Memory (hard budget: 10 GB phys_footprint, GPU included). AdamW keeps
+    fp32 weights but bf16 moments (`--optimizer adamw-bf16`); the MPS
+    allocator is hard-capped (`--mps-limit-gb 8`); grads are freed and the
+    MPS cache emptied every micro-step; freed CPU staging memory is handed
+    back to macOS; shards are memory-mapped. A self-check reads our own
+    phys_footprint every step and, above `--max-footprint-gb 10`,
+    checkpoints and exits 0 instead of letting macOS swap.
 
-Measured on the M2 Pro (torch 2.15, transformers 5.27, fake shards, defaults:
-fp32, micro-batch 2 x accum 16 x 1024 = 32768 tokens/step, activation
-checkpointing): ~870 tok/s (~38 s/step), MPS driver peak 8.7 GB, process peak
-footprint 9.35 GB, checkpoint 2.9 GB written in ~9-16 s. bf16 autocast was
-slower (~560 tok/s) on this GPU, so it is off by default.
+Measured on the M2 Pro (torch 2.15, transformers 5.27, real data, keep
+51,904 ids, micro-batch 1 x accum 32 x 1024 = 32768 tokens/step, fp32,
+activation checkpointing): ~655 tok/s (~50 s/step), phys_footprint peak
+~8.5 GB, checkpoint ~2.5 s. bf16 autocast was slower on this GPU.
 
 Dashboard: records go to metrics.jsonl; when BABBLE_RUNS_URL/BABBLE_RUNS_TOKEN
 are set, a numeric-only subset is POSTed to $BABBLE_RUNS_URL/api/runs/<--name>
@@ -65,14 +73,6 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# MPS caching-allocator limits (ratios of the GPU's recommended working set,
-# ~11.4 GB on a 16 GB M2 Pro). Without them the cache grows to ~11 GB driver /
-# 12 GB process footprint although live tensors are ~7.5 GB; with them the
-# allocator frees cached blocks early and hard-caps at ~9.7 GB. Must be set
-# before the first MPS allocation; an explicit environment value wins.
-os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.85")
-os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.7")
-
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -99,7 +99,7 @@ DEFAULT_PROMPTS = (
 OPERATIONAL = {
     "resume", "export", "export_dtype", "ckpt_minutes", "keep_ckpts", "log_every", "eval_every",
     "eval_seqs", "sample_every", "stop_after_steps", "device", "report", "report_interval", "data",
-    "max_new_tokens",
+    "max_new_tokens", "mps_limit_gb", "max_footprint_gb", "ce_chunk",
 }
 
 
@@ -197,7 +197,7 @@ class KeptEmbedding(nn.Module):
     def __init__(self, full_weight: torch.Tensor, keep_ids: np.ndarray):
         super().__init__()
         keep = torch.as_tensor(keep_ids, dtype=torch.long)
-        self.register_buffer("frozen", full_weight.detach().to(torch.bfloat16).clone(), persistent=False)
+        self.register_buffer("frozen", full_weight.detach().to(torch.bfloat16), persistent=False)
         self.kept = nn.Parameter(full_weight.detach()[keep].float().clone())
         f2k = torch.full((full_weight.shape[0],), -1, dtype=torch.long)
         f2k[keep] = torch.arange(len(keep))
@@ -247,6 +247,33 @@ class Shard:
     train_start: int = 0  # tokens [0, train_start) are held out for eval
 
 
+def npz_memmap(path: Path, key: str) -> np.ndarray:
+    """Read-only memmap of `key` inside an uncompressed .npz (np.savez). Clean
+    file-backed pages don't count toward the process's phys_footprint, so big
+    shards cost ~nothing; compressed members fall back to a normal load."""
+    import zipfile
+
+    with zipfile.ZipFile(path) as z:
+        info = z.getinfo(f"{key}.npy")
+        stored = info.compress_type == zipfile.ZIP_STORED
+    if stored:
+        with open(path, "rb") as f:
+            f.seek(info.header_offset)
+            local = f.read(30)
+            if local[:4] != b"PK\x03\x04":
+                raise ValueError(f"{path}: bad zip local header for {key}")
+            start = info.header_offset + 30 + int.from_bytes(local[26:28], "little") + int.from_bytes(local[28:30], "little")
+            f.seek(start)
+            version = np.lib.format.read_magic(f)
+            reader = np.lib.format.read_array_header_1_0 if version == (1, 0) else np.lib.format.read_array_header_2_0
+            shape, fortran, dtype = reader(f)
+            data_off = f.tell()
+        if not fortran and len(shape) == 1 and shape[0] > 0:
+            return np.memmap(path, dtype=dtype, mode="r", offset=data_off, shape=shape)
+    with np.load(path) as zz:
+        return np.asarray(zz[key])
+
+
 class ShardCache:
     def __init__(self, size: int = 5):
         self.size, self.d = size, {}
@@ -256,8 +283,7 @@ class ShardCache:
         if key not in self.d:
             if len(self.d) >= self.size:
                 self.d.pop(next(iter(self.d)))
-            with np.load(path) as z:
-                self.d[key] = (np.asarray(z["tokens"]), np.asarray(z["mask"]), np.asarray(z["doc_starts"], dtype=np.int64))
+            self.d[key] = (npz_memmap(path, "tokens"), npz_memmap(path, "mask"), np.asarray(npz_memmap(path, "doc_starts"), dtype=np.int64))
         else:
             self.d[key] = self.d.pop(key)
         return self.d[key]
@@ -418,6 +444,40 @@ def _tensor_bytes(t: torch.Tensor) -> np.ndarray:
 
 
 _DT = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16, "uint8": torch.uint8, "int64": torch.int64}
+_DT_NAME = {v: k for k, v in _DT.items()}
+
+
+def load_opt_state(opt, plist, names, reader, device):
+    """Rebuild optimizer state tensor by tensor from a CheckpointReader."""
+    scalars = reader.meta.get("opt_scalars", {})
+    fused = any(g.get("fused") or g.get("capturable") for g in opt.param_groups)
+    by_param = {}
+    for name in reader.names():
+        if name.startswith("opt/"):
+            k, n = name[4:].split("/", 1)
+            by_param.setdefault(n, []).append((k, name))
+        elif name.startswith(("exp_avg/", "exp_avg_sq/")):  # format of the first (d78be11) checkpoints
+            k, n = name.split("/", 1)
+            by_param.setdefault(n, []).append((k, name))
+            scalars.setdefault(n, {}).setdefault("step", reader.meta["opt_steps"])
+    for p in plist:
+        n = names[id(p)]
+        st = {}
+        for k, v in scalars.get(n, {}).items():
+            if k == "step" and isinstance(opt, torch.optim.AdamW):  # torch AdamW keeps step as a tensor
+                v = torch.tensor(float(v), dtype=torch.float32, device=p.device if fused else "cpu")
+            elif k == "step":
+                v = int(float(v))
+            st[k] = v
+        for k, name in by_param.get(n, []):
+            t = reader.get(name)
+            if isinstance(opt, torch.optim.AdamW):  # torch AdamW wants moments in the param dtype
+                t = t.to(p.dtype)
+            elif isinstance(opt, AdamWBf16):
+                t = t.to(torch.bfloat16)
+            st[k] = t.to(device)
+        if st:
+            opt.state[p] = st
 
 
 def write_checkpoint(ckpt_root: Path, step: int, tensors: list, meta: dict, keep_ids: np.ndarray, keep: int = 2) -> Path:
@@ -467,34 +527,65 @@ def list_checkpoints(ckpt_root: Path) -> list[Path]:
     return sorted(p for p in ckpt_root.iterdir() if p.is_dir() and p.name.startswith("step_") and not p.name.endswith(".tmp"))
 
 
-def read_checkpoint(path: Path):
-    meta = json.loads((path / "meta.json").read_text())
-    out = {}
-    crc = 0
-    with open(path / "state.bin", "rb") as f:
-        if f.read(8) != CKPT_MAGIC:
-            raise ValueError("bad magic")
-        hlen = int.from_bytes(f.read(8), "little")
-        header = json.loads(f.read(hlen))
-        for h in header:
-            buf = bytearray(h["nbytes"])
+class CheckpointReader:
+    """Verifies a checkpoint (magic, sizes, CRC) in 16 MB chunks, then reads
+    tensors one at a time on demand, so loading never holds a second full copy
+    of the model/optimizer in memory."""
+
+    CHUNK = 16 << 20
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.meta = json.loads((self.path / "meta.json").read_text())
+        self.file = self.path / "state.bin"
+        with open(self.file, "rb") as f:
+            if f.read(8) != CKPT_MAGIC:
+                raise ValueError("bad magic")
+            hlen = int.from_bytes(f.read(8), "little")
+            header = json.loads(f.read(hlen))
+            self.base = 16 + hlen
+            payload = sum(h["nbytes"] for h in header)
+            if payload != self.meta["payload_bytes"] or os.path.getsize(self.file) != self.base + payload:
+                raise ValueError("size mismatch")
+            crc, left = 0, payload
+            while left:
+                chunk = f.read(min(self.CHUNK, left))
+                if not chunk:
+                    raise ValueError("truncated")
+                crc = zlib.crc32(chunk, crc)
+                left -= len(chunk)
+        if crc != self.meta["payload_crc32"]:
+            raise ValueError("payload crc mismatch")
+        self.header = {h["name"]: h for h in header}
+        self.keep_ids = np.load(self.path / "keep_ids.npy")
+
+    def names(self):
+        return list(self.header)
+
+    def get(self, name: str) -> torch.Tensor:
+        h = self.header[name]
+        dt = _DT[h["dtype"]]
+        if not h["nbytes"]:
+            return torch.empty(h["shape"], dtype=dt)
+        buf = bytearray(h["nbytes"])
+        with open(self.file, "rb") as f:
+            f.seek(self.base + h["offset"])
             if f.readinto(buf) != h["nbytes"]:
-                raise ValueError(f"truncated at {h['name']}")
-            crc = zlib.crc32(buf, crc)
-            out[h["name"]] = torch.frombuffer(buf, dtype=torch.uint8).view(_DT[h["dtype"]]).reshape(h["shape"]) if h["nbytes"] else torch.empty(h["shape"], dtype=_DT[h["dtype"]])
-        if f.read(1):
-            raise ValueError("trailing bytes")
-    if crc != meta["payload_crc32"]:
-        raise ValueError("payload crc mismatch")
-    keep_ids = np.load(path / "keep_ids.npy")
-    return meta, out, keep_ids
+                raise ValueError(f"truncated at {name}")
+        return torch.frombuffer(buf, dtype=torch.uint8).view(dt).reshape(h["shape"])
+
+
+def read_checkpoint(path: Path):
+    """Whole checkpoint as (meta, {name: tensor}, keep_ids) -- for tests/tools."""
+    r = CheckpointReader(path)
+    return r.meta, {n: r.get(n) for n in r.names()}, r.keep_ids
 
 
 def load_latest(ckpt_root: Path):
+    """Newest checkpoint that verifies -> CheckpointReader, or None."""
     for p in reversed(list_checkpoints(ckpt_root)):
         try:
-            meta, tensors, keep_ids = read_checkpoint(p)
-            return p, meta, tensors, keep_ids
+            return CheckpointReader(p)
         except Exception as e:  # corrupt/partial: fall back to the previous one
             log(f"checkpoint {p.name} unreadable ({e}); trying an older one")
     return None
@@ -614,7 +705,9 @@ def default_model_factory(cfg: dict):
         conf = AutoConfig.from_pretrained(cfg["init_config"])
         torch.manual_seed(cfg["seed"])
         return AutoModelForCausalLM.from_config(conf, dtype=torch.float32, attn_implementation="sdpa")
-    kw = dict(dtype=torch.float32, attn_implementation="sdpa")
+    # Loaded in bf16 (the hub dtype; upcasting later is exact) so the CPU copy
+    # is 1 GB, not 2. run() upcasts the trainable params on the device.
+    kw = dict(dtype=torch.bfloat16, attn_implementation="sdpa")
     try:
         return AutoModelForCausalLM.from_pretrained(cfg["base"], local_files_only=True, **kw)
     except Exception:
@@ -757,6 +850,114 @@ def phase_schedule(cfg: dict) -> list[tuple[int, int, int]]:
     return out
 
 
+def phys_footprint() -> tuple[int, int]:
+    """(current, lifetime peak) phys_footprint of this process in bytes -- the
+    number `footprint -p` / Activity Monitor report, GPU (Metal) memory
+    included. macOS only; elsewhere (RSS, peak RSS)."""
+    if sys.platform == "darwin":
+        import ctypes
+
+        class RUsageInfoV4(ctypes.Structure):
+            _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [(n, ctypes.c_uint64) for n in (
+                "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins", "wired_size", "resident_size",
+                "phys_footprint", "proc_start_abstime", "proc_exit_abstime", "child_user_time", "child_system_time",
+                "child_pkg_idle_wkups", "child_interrupt_wkups", "child_pageins", "child_elapsed_abstime", "diskio_bytesread",
+                "diskio_byteswritten", "cpu_time_qos_default", "cpu_time_qos_maintenance", "cpu_time_qos_background",
+                "cpu_time_qos_utility", "cpu_time_qos_legacy", "cpu_time_qos_user_initiated", "cpu_time_qos_user_interactive",
+                "billed_system_time", "serviced_system_time", "logical_writes", "lifetime_max_phys_footprint", "instructions",
+                "cycles", "billed_energy", "serviced_energy", "interval_max_phys_footprint", "runnable_time")]
+
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        ri = RUsageInfoV4()
+        if lib.proc_pid_rusage(os.getpid(), 4, ctypes.byref(ri)) == 0:
+            return int(ri.phys_footprint), int(ri.lifetime_max_phys_footprint)
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    cur = peak
+    try:
+        with open("/proc/self/statm") as f:
+            cur = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except OSError:
+        pass
+    return int(cur), int(peak)
+
+
+def release_cpu_memory() -> None:
+    """gc + hand freed malloc pages back to the OS. macOS keeps freed large
+    blocks as 'reusable' and still counts them in phys_footprint (a 2 GB
+    staging tensor stays 2 GB of footprint after `del`) until this is called."""
+    import gc
+
+    gc.collect()
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            libc.malloc_zone_pressure_relief(None, ctypes.c_size_t(0))
+        except Exception:
+            pass
+
+
+def mem_report(tag: str, device) -> None:
+    """One log line: live MPS tensors, MPS driver total, process footprint."""
+    parts = []
+    if device.type == "mps":
+        parts.append(f"mps live {torch.mps.current_allocated_memory() / 1e9:.2f} GB, driver {torch.mps.driver_allocated_memory() / 1e9:.2f} GB")
+    parts.append(f"footprint {phys_footprint()[0] / 1e9:.2f} GB")
+    log(f"mem[{tag}]: " + ", ".join(parts))
+
+
+def configure_mps_memory(limit_gb: float) -> None:
+    """Hard-cap the MPS allocator at `limit_gb` (it frees cached blocks before
+    raising OOM), as a fraction of torch.mps.recommended_max_memory(). Env
+    watermarks can't be used: querying the recommended size initialises the
+    allocator, after which the env vars are no longer read."""
+    if limit_gb and limit_gb > 0 and torch.backends.mps.is_available():
+        rec = torch.mps.recommended_max_memory()
+        frac = min(2.0, limit_gb * 1e9 / rec)
+        torch.mps.set_per_process_memory_fraction(frac)
+        log(f"mps memory cap {limit_gb:.1f} GB ({frac:.3f} of recommended {rec / 1e9:.2f} GB)")
+
+
+class AdamWBf16(torch.optim.Optimizer):
+    """AdamW with fp32 parameters but bf16 moments in memory (and on disk):
+    2 bytes/param/moment instead of 4, i.e. -1.6 GB on this model. The update
+    itself is computed in fp32 per parameter; only the stored moments are
+    rounded. With beta2=0.95 each step moves v by >=5%, far above bf16's 0.4%
+    resolution, so the rounding is noise, not bias."""
+
+    def __init__(self, params, lr=5e-5, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0):
+        super().__init__(params, dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay))
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        for g in self.param_groups:
+            b1, b2 = g["betas"]
+            for p in g["params"]:
+                if p.grad is None:
+                    continue
+                st = self.state[p]
+                if not st:
+                    st["step"] = 0
+                    st["exp_avg"] = torch.zeros_like(p, dtype=torch.bfloat16)
+                    st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.bfloat16)
+                st["step"] += 1
+                t = st["step"]
+                grad = p.grad.float()
+                m = st["exp_avg"].float().mul_(b1).add_(grad, alpha=1 - b1)
+                v = st["exp_avg_sq"].float().mul_(b2).addcmul_(grad, grad, value=1 - b2)
+                st["exp_avg"].copy_(m)
+                st["exp_avg_sq"].copy_(v)
+                if g["weight_decay"]:
+                    p.mul_(1 - g["lr"] * g["weight_decay"])
+                denom = v.div_(1 - b2**t).sqrt_().add_(g["eps"])
+                p.addcdiv_(m, denom, value=-g["lr"] / (1 - b1**t))
+                del grad, m, v, denom
+        return None
+
+
 def mem_bytes(device) -> int:
     if device.type == "mps":
         return int(torch.mps.driver_allocated_memory())
@@ -775,12 +976,19 @@ def build_optimizer(model: Booper, cfg: dict, device):
             continue
         (decay if p.ndim == 2 and not n.startswith("emb.") else no_decay).append(p)
     groups = [{"params": decay, "weight_decay": cfg["weight_decay"]}, {"params": no_decay, "weight_decay": 0.0}]
+    kind = cfg.get("optimizer", "adamw")
+    if kind == "adamw-bf16":
+        return AdamWBf16(groups, lr=cfg["lr"], betas=(0.9, 0.95), eps=1e-8)
+    if kind == "adafactor":
+        from transformers.optimization import Adafactor
+
+        return Adafactor(groups, lr=cfg["lr"], relative_step=False, scale_parameter=False, warmup_init=False, beta1=None)
     kw = dict(lr=cfg["lr"], betas=(0.9, 0.95), eps=1e-8)
     if device.type == "mps":
-        try:
-            return torch.optim.AdamW(groups, fused=True, **kw)
-        except Exception as e:
-            log(f"fused AdamW unavailable on mps ({e}); using foreach")
+        # Single-tensor (for-loop) AdamW: fused/foreach build multi-tensor
+        # temporaries that pushed the step's peak ~1 GB higher on MPS; the loop
+        # costs <1 s per ~48 s step.
+        return torch.optim.AdamW(groups, foreach=False, fused=False, **kw)
     return torch.optim.AdamW(groups, **kw)
 
 
@@ -806,6 +1014,12 @@ def run(args, model_factory=None, tokenizer=None):
         for k in OPERATIONAL:
             if k in cli:
                 cfg[k] = cli[k]
+        # micro-batch split is a memory knob, not a training change, as long as
+        # tokens/step (and so the LR schedule and data order) stay the same.
+        if cfg.get("optimizer", "adamw") in ("adamw", "adamw-bf16") and cli["optimizer"] in ("adamw", "adamw-bf16"):
+            cfg["optimizer"] = cli["optimizer"]
+        if cli["micro_batch"] * cli["grad_accum"] == cfg["micro_batch"] * cfg["grad_accum"]:
+            cfg["micro_batch"], cfg["grad_accum"] = cli["micro_batch"], cli["grad_accum"]
         changed = {k for k in cli if k not in OPERATIONAL and k in cfg and cli[k] != cfg[k]}
         if changed:
             log(f"--resume: using the run's saved config; ignoring CLI values for {sorted(changed)}")
@@ -821,10 +1035,18 @@ def run(args, model_factory=None, tokenizer=None):
     amp_dtype = {"bf16": torch.bfloat16, "none": None}[cfg["amp"]]
     torch.manual_seed(cfg["seed"])
 
+    if device.type == "mps":
+        configure_mps_memory(cfg.get("mps_limit_gb", 0))
     tok = tokenizer if tokenizer is not None else default_tokenizer(cfg)
     resume = load_latest(out / "ckpt") if (args.resume or args.export) else None
     if resume is not None:
-        ck_path, meta, tensors, keep_ids = resume
+        ck_path, meta, keep_ids = resume.path, resume.meta, resume.keep_ids
+        was, now = meta.get("optimizer", "adamw"), cfg.get("optimizer", "adamw")
+        adam = {"adamw", "adamw-bf16"}  # same state (step, exp_avg, exp_avg_sq); only the moment dtype differs
+        if was != now and not args.export and not (was in adam and now in adam):
+            raise SystemExit(f"checkpoint was written by optimizer {was!r}, config says {now!r}")
+        if was != now:
+            log(f"optimizer {was} -> {now}: Adam moments carried over (dtype converted)")
         if data_dir and not args.export and meta["manifest_sha256"] != manifest_hash(data_dir):
             raise SystemExit("data manifest changed since this run started; refusing to resume onto different data")
         cfg["manifest_sha256"] = meta["manifest_sha256"]
@@ -838,18 +1060,26 @@ def run(args, model_factory=None, tokenizer=None):
         keep_ids = build_keep_ids(counts, specials, n_rows, coverage=cfg["keep_coverage"])
         cov = counts[keep_ids[keep_ids < len(counts)]].sum() / max(1, counts.sum())
         log(f"vocab trim: {len(keep_ids)} kept ids of {n_rows} ({cov:.6%} of token occurrences)")
-    model = Booper(causal, keep_ids, ce_chunk=cfg.get("ce_chunk", 1024))
+    model = Booper(causal, keep_ids, ce_chunk=cfg.get("ce_chunk", 512))
     del causal
-    if resume is not None:
-        if meta["frozen_crc"] != model.emb.frozen_checksum():
-            raise SystemExit("frozen embedding table differs from the checkpoint's (different base model?)")
-        params = dict(model.named_parameters())
-        for n, p in params.items():
-            p.data.copy_(tensors[f"param/{n}"])
-    model.to(device)
     import gc
 
     gc.collect()
+    if resume is not None and meta["frozen_crc"] != model.emb.frozen_checksum():
+        raise SystemExit("frozen embedding table differs from the checkpoint's (different base model?)")
+    # Move parameter by parameter, already in fp32 (trainable weights live in
+    # fp32; buffers stay bf16): no whole-model second copy on either side, and
+    # no freed bf16 MPS buffers left behind. On macOS freed memory keeps
+    # counting toward phys_footprint until it is reused or relieved.
+    named = list(model.named_parameters())
+    for n, p in named:
+        src = resume.get(f"param/{n}") if resume is not None else p.data
+        p.data = src.float().to(device)
+        del src
+    model.to(device)  # the remaining buffers
+    del named
+    release_cpu_memory()
+    mem_report("model", device)
     if args.export:
         export_hf(model, Path(args.export), cfg, keep_ids, tok, dtype=cfg["export_dtype"], step=meta["step"])
         return {"exported": str(args.export)}
@@ -886,18 +1116,16 @@ def run(args, model_factory=None, tokenizer=None):
 
     step, tokens_seen = 0, 0
     if resume is not None:
-        st = {}
-        for i, p in enumerate(plist):
-            n = names[id(p)]
-            st[i] = {"step": torch.tensor(float(meta["opt_steps"])), "exp_avg": tensors[f"exp_avg/{n}"], "exp_avg_sq": tensors[f"exp_avg_sq/{n}"]}
-        opt.load_state_dict({"state": st, "param_groups": opt.state_dict()["param_groups"]})
+        load_opt_state(opt, plist, names, resume, device)
+        release_cpu_memory()
+        mem_report("optimizer state", device)
         for k, s in meta["streams"].items():
             streams[k].load(s)
         step, tokens_seen = meta["step"] + 1, meta["tokens"]
-        torch.set_rng_state(tensors["rng/cpu"])
-        if device.type == "mps" and "rng/mps" in tensors:
-            torch.mps.set_rng_state(tensors["rng/mps"])
-        del tensors
+        torch.set_rng_state(resume.get("rng/cpu"))
+        if device.type == "mps" and "rng/mps" in resume.header:
+            torch.mps.set_rng_state(resume.get("rng/mps"))
+        del resume
         truncate_jsonl(out / "metrics.jsonl", meta["step"])
         truncate_jsonl(out / "samples.jsonl", meta["step"])
 
@@ -930,18 +1158,21 @@ def run(args, model_factory=None, tokenizer=None):
     def save(reason):
         t0 = time.time()
         ts = [(f"param/{names[id(p)]}", p, "float32") for p in plist]
-        md = cfg["moments_dtype"]
-        for p in plist:
-            s = opt.state[p]
-            ts.append((f"exp_avg/{names[id(p)]}", s["exp_avg"], md))
-            ts.append((f"exp_avg_sq/{names[id(p)]}", s["exp_avg_sq"], md))
+        scalars = {}
+        for p in plist:  # optimizer state in its in-memory dtype: exact resume
+            for k, v in opt.state[p].items():
+                if torch.is_tensor(v) and v.numel() > 1:
+                    ts.append((f"opt/{k}/{names[id(p)]}", v, _DT_NAME[v.dtype]))
+                else:
+                    scalars.setdefault(names[id(p)], {})[k] = float(v) if torch.is_tensor(v) else v
         ts.append(("rng/cpu", torch.get_rng_state(), "uint8"))
         if device.type == "mps":
             ts.append(("rng/mps", torch.mps.get_rng_state(), "uint8"))
         meta = {"step": step, "tokens": tokens_seen, "opt_steps": step + 1, "phase": phase_at(step), "streams": {k: v.state() for k, v in streams.items()},
                 "manifest_sha256": cfg["manifest_sha256"], "frozen_crc": model.emb.frozen_checksum(), "format": FORMAT, "reason": reason, "time": time.time(),
-                "moments_dtype": md, "base": cfg["base"]}
+                "optimizer": cfg.get("optimizer", "adamw"), "opt_scalars": scalars, "base": cfg["base"]}
         p = write_checkpoint(out / "ckpt", step, ts, meta, keep_ids, keep=cfg["keep_ckpts"])
+        release_cpu_memory()  # the per-tensor .cpu() staging copies
         log(f"checkpoint {p.name} ({reason}) in {time.time() - t0:.1f}s")
 
     def evaluate():
@@ -979,7 +1210,15 @@ def run(args, model_factory=None, tokenizer=None):
     last_ckpt = time.monotonic()
     t_log, tok_log, loss_acc, n_acc = time.monotonic(), 0, 0.0, 0
     peak_mem = 0
+    fp_peak = 0  # max phys_footprint sampled during training (load-time spikes excluded)
+    fp_limit = cfg.get("max_footprint_gb", 0) * 1e9
     stopped = None
+
+    def sample_footprint():
+        nonlocal fp_peak
+        cur, _ = phys_footprint()
+        fp_peak = max(fp_peak, cur)
+        return cur
     steps_this_run = 0
     while step < total_steps:
         phase = phase_at(step)
@@ -1003,15 +1242,26 @@ def run(args, model_factory=None, tokenizer=None):
             inp, pos, attn, tgt = to_dev(mb)
             with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                 ls = model.loss_sum(inp, pos, attn, tgt)
+            if steps_this_run == 0 and mb is micro[0]:
+                mem_report("first forward", device)
             (ls / max(1, n_tgt)).backward()
+            if steps_this_run == 0 and mb is micro[0]:
+                mem_report("first backward", device)
             step_loss += float(ls.detach())
+            del ls, inp, pos, attn, tgt
             peak_mem = max(peak_mem, mem_bytes(device))
+            sample_footprint()
+            if device.type == "mps":
+                torch.mps.empty_cache()  # return backward's transient blocks before the next micro-batch
+        micro = None
         gn = float(torch.nn.utils.clip_grad_norm_(plist, cfg["grad_clip"]))
         opt.step()
-        opt.zero_grad(set_to_none=True)
         peak_mem = max(peak_mem, mem_bytes(device))
+        sample_footprint()
+        opt.zero_grad(set_to_none=True)
         if device.type == "mps":
             torch.mps.empty_cache()  # ~free with 30+ s steps; keeps the cached-block pool from creeping up
+        fp_now = sample_footprint()
         tokens_seen += tps
         tok_log += tps
         loss_acc += step_loss / max(1, n_tgt)
@@ -1024,15 +1274,20 @@ def run(args, model_factory=None, tokenizer=None):
             dt = time.monotonic() - t_log
             tok_s = tok_log / max(dt, 1e-9)
             rec = {"step": step, "phase": phase, "tokens": tokens_seen, "loss": loss_acc / n_acc, "lr": lr, "tok_s": tok_s, "grad_norm": gn,
-                   "rss_gb": peak_mem / 1e9, "steps_total": total_steps, "eta_s": (total_steps - step - 1) * tps / max(tok_s, 1e-9)}
+                   "rss_gb": fp_peak / 1e9, "footprint_gb": fp_now / 1e9, "mps_gb": peak_mem / 1e9, "steps_total": total_steps, "eta_s": (total_steps - step - 1) * tps / max(tok_s, 1e-9)}
             report(rec)
-            log(f"step {step}/{total_steps} p{phase} loss {rec['loss']:.4f} lr {lr:.2e} {tok_s:,.0f} tok/s gn {gn:.2f} mem {peak_mem / 1e9:.2f} GB")
+            log(f"step {step}/{total_steps} p{phase} loss {rec['loss']:.4f} lr {lr:.2e} {tok_s:,.0f} tok/s gn {gn:.2f} footprint {fp_now / 1e9:.2f} GB (peak {fp_peak / 1e9:.2f}, mps {peak_mem / 1e9:.2f})")
             t_log, tok_log, loss_acc, n_acc = time.monotonic(), 0, 0.0, 0
         sample_now = cfg["sample_every"] > 0 and (step + 1) % cfg["sample_every"] == 0
         if (cfg["eval_every"] > 0 and (step + 1) % cfg["eval_every"] == 0) or sample_now:
             do_eval(sample_now)
+            release_cpu_memory()
             t_log = time.monotonic()  # keep eval time out of tok/s
 
+        if fp_limit and fp_now > fp_limit and not stop.reason:
+            stop.reason = "footprint"
+            log(f"MEMORY GUARD: phys_footprint {fp_now / 1e9:.2f} GB > --max-footprint-gb {fp_limit / 1e9:.1f}; "
+                "checkpointing and exiting 0 instead of letting macOS swap. Lower --micro-batch/--mps-limit-gb before resuming.")
         if stop.reason or (cfg.get("stop_after_steps") and steps_this_run >= cfg["stop_after_steps"]):
             stopped = stop.reason or "stop_after_steps"
             save(stopped)
@@ -1046,13 +1301,13 @@ def run(args, model_factory=None, tokenizer=None):
     if stopped:
         report({"event": "pause", "reason": stopped, "step": step})
         log(f"stopped ({stopped}) after step {step}; resume with --resume")
-        return {"stopped": stopped, "step": step, "peak_mem": peak_mem}
+        return {"stopped": stopped, "step": step, "peak_mem": peak_mem, "peak_footprint": fp_peak}
     step = total_steps - 1
     save("final")
     rec = do_eval(True)
     report({"event": "done", "step": step, "val": rec["val"], "source_val": rec["source_val"], "samples": rec.get("samples", [])})
     export_hf(model, out / "export", cfg, keep_ids, tok, dtype=cfg["export_dtype"], step=step)
-    return {"done": True, "step": step, "peak_mem": peak_mem}
+    return {"done": True, "step": step, "peak_mem": peak_mem, "peak_footprint": fp_peak}
 
 
 # ----------------------------------------------------------------------------- fake data (tests / benchmark)
@@ -1112,20 +1367,30 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--rehearsal", type=float, default=0.1, help="fraction of phase-4 sequences drawn from phases 1-3")
     ap.add_argument("--seq-len", type=int, default=1024)
     ap.add_argument("--packing", choices=("docmask", "plain"), default="docmask")
-    # micro 2 x accum 16: same ~870 tok/s as micro 4/8 on the M2 Pro, ~2 GB less memory.
-    ap.add_argument("--micro-batch", type=int, default=2)
-    ap.add_argument("--grad-accum", type=int, default=16)
+    # micro 1 x accum 32: ~same tok/s as larger micro-batches on the M2 Pro, least memory.
+    # On --resume these two may change as long as their product (tokens/step) doesn't.
+    ap.add_argument("--micro-batch", type=int, default=1)
+    ap.add_argument("--grad-accum", type=int, default=32)
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--warmup", type=int, default=500)
     ap.add_argument("--weight-decay", type=float, default=0.1)
     ap.add_argument("--grad-clip", type=float, default=1.0)
-    ap.add_argument("--ce-chunk", type=int, default=1024, help="rows of (rows x n_keep) logits materialised at once")
+    ap.add_argument("--ce-chunk", type=int, default=512, help="rows of (rows x n_keep) logits materialised at once")
     ap.add_argument("--keep-coverage", type=float, default=0.9999)
     # Measured on the M2 Pro (torch 2.15): fp32 ~890 tok/s vs bf16 autocast ~560
     # and fp16 ~770 at micro-batch 4, so plain fp32 is both fastest and safest.
     ap.add_argument("--amp", choices=("none", "bf16"), default="none", help="none = fp32 (default); fp16 is not offered (no grad scaler)")
     ap.add_argument("--no-grad-checkpointing", dest="grad_checkpointing", action="store_false")
-    ap.add_argument("--moments-dtype", choices=("bfloat16", "float32"), default="bfloat16", help="Adam moment precision inside checkpoints")
+    # Measured on the M2 Pro, real data, micro-batch 1, keep 51,904 (phys_footprint peak):
+    #   adamw      needs an MPS cap >9 GB -> footprint ~10.3 GB (over the 10 GB budget)
+    #   adamw-bf16 cap 8 GB -> footprint ~8.5 GB, ~655 tok/s   <- default
+    #   adafactor  uncapped -> footprint 6.7 GB, ~690 tok/s (no momentum; quality cost)
+    ap.add_argument("--optimizer", choices=("adamw-bf16", "adamw", "adafactor"), default="adamw-bf16",
+                    help="adamw-bf16: AdamW with fp32 weights, bf16 moments (default); adamw: torch AdamW, fp32 moments "
+                         "(+1.6 GB); adafactor: factored 2nd moment, no momentum (-1.6 GB). adamw<->adamw-bf16 may switch on --resume")
+    ap.add_argument("--mps-limit-gb", type=float, default=8.0, help="hard cap for the MPS allocator (0 = torch default)")
+    ap.add_argument("--max-footprint-gb", type=float, default=10.0,
+                    help="if the process phys_footprint exceeds this at a step boundary: checkpoint, exit 0 (0 = off)")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--device", default="auto")
     ap.add_argument("--ckpt-minutes", type=float, default=20.0)

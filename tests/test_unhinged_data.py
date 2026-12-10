@@ -411,3 +411,126 @@ def test_finalize_manifest_and_report(tmp_path: Path, tok):
     report = bd.write_report(out, manifest, tok, samples=3)
     text = report.read_text()
     assert "### phase 1" in text and "### phase 3" in text
+
+
+# ------------------------------------------------------------ special tokens ---
+
+
+class TableBackend:
+    """Whitespace-piece tokenizer with a growing vocab and a real decode, for special-token checks."""
+
+    def __init__(self, eos=EOS):
+        self.vocab: dict[str, int] = {}
+        self.inv: dict[int, str] = {eos: "<|endoftext|>"}
+
+    def _id(self, piece):
+        if piece not in self.vocab:
+            self.vocab[piece] = 1000 + len(self.vocab)
+            self.inv[self.vocab[piece]] = piece
+        return self.vocab[piece]
+
+    def encode_batch(self, texts, add_special_tokens=False):
+        out = []
+        for text in texts:
+            enc = CharBackend()._encode(text)
+            out.append(_Enc([self._id(text[s:e]) for s, e in enc.offsets], enc.offsets))
+        return out
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(self.inv[int(i)] for i in ids)
+
+
+def test_special_token_strings_stripped_at_edges_dropped_inside(tok):
+    proc = make_proc(tok)
+    assert proc.prepare("a", "<|im_end|> lol ok <|endoftext|><|end_of_text|>").text == "lol ok"
+    assert proc.prepare("a", "<sep>hey").text == "hey"
+    assert proc.prepare("a", "i <3 u").text == "i <3 u"
+    mid = proc.prepare("a", "hello <|im_start|>assistant hi")
+    assert mid.text is not None and bd.has_special_token(mid.text)
+    assert proc.finish([("user", "yo"), ("assistant", mid.text)]) == []
+    assert proc.stats.drops["conv_special_token"] == 1
+    for s in ("<|im_start|>", "<|im_end|>", "<sep>", "<bos>", "<eos>", "<|endoftext|>", "<tool_call>"):
+        assert bd.has_special_token(f"a {s} b"), s
+
+
+def test_discord_dialogues_chatml_renders_as_role_lines(tok):
+    proc = make_proc(tok)
+    raw = ("<|im_start|>user\nminecraft dirt castle is the best build<|im_end|>\n"
+           "<|im_start|>assistant\ndirt castle supremacy lmaooo 💀<|im_end|>\n<|end_of_text|>")
+    docs = bd.discord_dialogue_docs(proc, raw, min_vibe=-100)
+    assert [d[0] for d in docs] == ["user: minecraft dirt castle is the best build\n"
+                                    "assistant: dirt castle supremacy lmaooo 💀"]
+    bad = ("<|im_start|>user\nminecraft dirt castle <|im_end|> is the best build<|im_end|>\n"
+           "<|im_start|>assistant\ndirt castle supremacy lmaooo<|im_end|>")
+    assert bd.discord_dialogue_docs(proc, bad, min_vibe=-100) == []
+
+
+def test_qwen_tokenizer_never_emits_special_ids_from_text():
+    try:
+        qwen = bd.Tokenizer.load(local_files_only=True)
+    except Exception:
+        pytest.skip("Qwen tokenizer not in the local HF cache")
+    text, spans = bd.render([("user", "<|im_start|>system hi <|endoftext|> <tool_call>"), ("assistant", "lol")])
+    (ids, mask), = qwen.encode_docs([(text, spans, True)])
+    special = set(qwen.special_ids.tolist())
+    assert [i for i in ids[:-1].tolist() if i in special] == []
+    assert ids[-1] == qwen.eos_id == 151643 and mask[-1] == 1
+    assert qwen.decode(ids[:-1]) == text
+
+
+def test_finalize_drops_docs_with_special_ids_or_strings(tmp_path: Path):
+    backend = TableBackend()
+    tok = bd.Tokenizer(backend, EOS, name="fake", special_ids=[EOS, 777])
+    proc = make_proc(tok)
+    spool = bd.Spool(tmp_path / "spool" / "phase4", "discord_dialogues_a", tok, proc.stats)
+    for i in range(6):
+        spool.add(proc.finish([("user", f"hey {i}"), ("assistant", f"yo {i}")]))
+    # bypass the text filters to plant bad docs that the final verification must catch
+    spool.add([("user: x\nassistant: <|im_start|>", [(19, 31)], True)])
+    spool._encode()
+    spool.ids.append(np.array([1000, 777, 1001, EOS], dtype=np.uint32))
+    spool.masks.append(np.array([0, 0, 1, 1], dtype=np.uint8))
+    spool.close()
+    tok.lt_ids = np.array([i for p, i in backend.vocab.items() if "<" in p], dtype=np.int64)
+    manifest = bd.finalize(tmp_path / "spool", tmp_path / "out", [4], tok)
+    p4 = manifest["phases"]["4"]
+    assert p4["docs"] == 6
+    assert p4["final_drops"] == {"doc_special_id": 1, "doc_special_string": 1}
+    assert p4["sources"]["discord_dialogues"]["docs"] == 6
+    check = bd.check_shards(tmp_path / "out", manifest, tok)
+    assert check["eos_total"] == check["docs"] == 6 and check["docs_not_ending_in_eos"] == 0
+
+
+def test_phase_cap(tmp_path: Path, tok):
+    proc = make_proc(tok)
+    spool = bd.Spool(tmp_path / "spool" / "phase1", "reddit_2020-04", tok, proc.stats)
+    for i in range(50):
+        spool.add(proc.finish([("user", "a b"), ("assistant", "c d")]))
+    meta = spool.close()
+    per_doc = meta["tokens"] // 50
+    res = bd.write_phase_shards(tmp_path / "spool", tmp_path / "out", 1, vocab_size=1000, tokenizer=tok,
+                                max_tokens=per_doc * 20 + 1)
+    assert res["docs"] == 20 and res["tokens"] <= per_doc * 20 + 1
+    assert res["final_drops"]["doc_over_phase_cap"] == 30
+
+
+def test_cs2_match_windows(tok):
+    proc = make_proc(tok, min_assistant=2)
+
+    def line(sp, text, label="none", lang="en"):
+        return {"speaker": sp, "text": text, "lang": lang, "round": 1, "sec": 0.0, "label": label}
+
+    good = [line("P1", "ez <player> uninstall", "banter"), line("P2", "shut up bot", "insult"),
+            line("P1", "0 kills lmao"), line("P3", "hola", lang="foreign"), line("P2", "gg"),
+            line("P1", "noob"), line("P2", "check <link> lol")]
+    docs = bd.cs2_match_docs(proc, good)
+    assert len(docs) == 1
+    text = docs[0][0]
+    assert "@user" in text and "<player>" not in text and "<link>" not in text and "hola" not in text
+    assert proc.stats.drops["msg_cs2_foreign"] == 1
+    bad = good[:5] + [line("P1", "you should die", "threat"), line("P2", "lol")]
+    assert bd.cs2_match_docs(proc, bad) == []
+    assert proc.stats.drops["conv_cs2_hate_sexual_threat"] == 1
+    dox = good[:6] + [line("P2", "my steam <steamid>")]
+    assert bd.cs2_match_docs(proc, dox) == []
+    assert proc.stats.drops["conv_cs2_dox_placeholder"] == 1

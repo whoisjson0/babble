@@ -61,13 +61,15 @@ SHARD_TOKENS = 20_000_000
 DEDUPE_KEEP = 50  # an exact message seen more than this many times is copypasta spam
 DEDUPE_MIN_CHARS = 30  # shorter messages ("lol", "gg") are ordinary chat, not copypasta
 DISCORD_REVISION = "a8b2294bd5b4acfe4ce537b688e7eee111c50fe2"
-DISCORD_MIN_VIBE = 0.75  # docs/reports/UNHINGED_DATA_2026-10-14.md: the strict end of the sweep
+DISCORD_MIN_VIBE = 0.5  # the normal end of docs/reports/UNHINGED_DATA_2026-10-14.md's sweep (0.75 was the strict end)
+DISCORD_LONGCTX_V2_END = 6_701_929  # longctx-v2 read discord_vibe rows 233,990..6,701,929; read past them first
+DISCORD_LONGCTX_V1_END = 233_989
 DISCORD_MIN_TARGETS = 1
 IMAGE_REACTION_FRAC = 0.03
 SEED = 20261209
 
 PHASE_MIN_ASSISTANT = {1: 2, 2: 2, 3: 1, 4: 1}
-PHASE_TARGET_TOKENS = {1: 200_000_000, 2: 60_000_000, 3: 10_000_000, 4: 80_000_000}
+PHASE_TARGET_TOKENS = {1: 100_000_000, 2: 50_000_000, 3: 10_000_000, 4: 90_000_000}
 
 SUBREDDIT_ALLOWLIST = (
     # shitposting / copypasta / memes
@@ -171,6 +173,23 @@ _ROAST_ID_RE = re.compile(
     r"Academy|Middle School)\b|\byour (?:instagram|insta|snap|snapchat|tiktok|twitter|facebook)\b|\bdoxx?)",
 )
 _CAPWORD_RE = re.compile(r"\b[A-Z][a-z]{2,}\b")
+
+
+# Special-token strings (ChatML, Qwen added tokens, the old babble layout tokens) must never survive
+# inside message text. At a message's edges they are stripped (ChatML residue); anywhere else the
+# whole conversation is dropped (`conv_special_token`).
+_SPECIAL_TOKEN_RE = re.compile(
+    r"<\|[A-Za-z0-9_]{1,40}\|>|</?(?:sep|bos|eos|pad|unk|s|tool_call|tool_response|think)>", re.I
+)
+_SPECIAL_EDGE_RE = re.compile(rf"^(?:\s*(?:{_SPECIAL_TOKEN_RE.pattern}))+\s*|\s*(?:(?:{_SPECIAL_TOKEN_RE.pattern})\s*)+$", re.I)
+
+
+def strip_special_edges(text: str) -> str:
+    return _SPECIAL_EDGE_RE.sub("", text)
+
+
+def has_special_token(text: str) -> bool:
+    return _SPECIAL_TOKEN_RE.search(text) is not None
 
 
 def clean_text(text: str | None) -> str:
@@ -448,17 +467,43 @@ def token_mask(offsets: np.ndarray, spans: Sequence[tuple[int, int]]) -> np.ndar
 class Tokenizer:
     """Thin wrapper over the fast Qwen tokenizer (the `tokenizers` backend)."""
 
-    def __init__(self, backend, eos_id: int, name: str = TOKENIZER_NAME):
+    def __init__(self, backend, eos_id: int, name: str = TOKENIZER_NAME, *,
+                 special_ids: Iterable[int] = (), lt_ids: Iterable[int] = ()):
         self.backend = backend
         self.eos_id = int(eos_id)
         self.name = name
+        # every added/special id (incl. eos): only the eos that ends a document may appear in a shard
+        self.special_ids = np.array(sorted(set(int(i) for i in special_ids) | {self.eos_id}), dtype=np.int64)
+        # ids whose text contains "<": a document without them cannot spell a special-token string
+        self.lt_ids = np.array(sorted(set(int(i) for i in lt_ids)), dtype=np.int64)
+        if hasattr(backend, "encode_special_tokens"):
+            # Message text is data: "<|im_start|>" typed by a user must tokenize as plain text,
+            # never as the special id. The eos that ends a document is appended by id.
+            backend.encode_special_tokens = True
 
     @classmethod
-    def load(cls, name: str = TOKENIZER_NAME) -> "Tokenizer":
+    def load(cls, name: str = TOKENIZER_NAME, local_files_only: bool = False) -> "Tokenizer":
         from transformers import AutoTokenizer
 
-        tok = AutoTokenizer.from_pretrained(name)
-        return cls(tok.backend_tokenizer, tok.convert_tokens_to_ids(EOS_TOKEN), name)
+        tok = AutoTokenizer.from_pretrained(name, local_files_only=local_files_only)
+        from tokenizers import Tokenizer as HFTokenizer
+
+        # Mark every added token special (Qwen's <tool_call>, <|fim_*|> ... are "added" but not
+        # "special"), so encode_special_tokens=True makes all of them plain text inside messages.
+        spec = json.loads(tok.backend_tokenizer.to_str())
+        for added_tok in spec.get("added_tokens", []):
+            added_tok["special"] = True
+        backend = HFTokenizer.from_str(json.dumps(spec))
+        added = backend.get_added_tokens_decoder()
+        lt = [i for t, i in backend.get_vocab(with_added_tokens=True).items() if "<" in t]
+        return cls(backend, tok.convert_tokens_to_ids(EOS_TOKEN), name, special_ids=added.keys(), lt_ids=lt)
+
+    @property
+    def added_token_strings(self) -> list[str]:
+        try:
+            return [t.content for t in self.backend.get_added_tokens_decoder().values()]
+        except AttributeError:
+            return []
 
     def count(self, lines: Sequence[str]) -> list[int]:
         return [len(e.ids) for e in self.backend.encode_batch(list(lines), add_special_tokens=False)]
@@ -632,6 +677,8 @@ class Processor:
 
                 raw = rewrite_gifs(raw)[0]
             cleaned = clean_text(raw)
+            if "<" in cleaned:
+                cleaned = strip_special_edges(cleaned)
             had_url = bool(_URL_RE.search(cleaned))
             cleaned = strip_urls(cleaned) if had_url else cleaned
             cleaned = scrub_mentions(cleaned, names)
@@ -665,6 +712,8 @@ class Processor:
     def check_turns(self, turns: Sequence[tuple[str, str]], *, strict_sexual: bool = False,
                     extra: Callable[[Sequence[tuple[str, str]]], str | None] | None = None) -> str | None:
         texts = [t for _, t in turns]
+        if any(has_special_token(t) for t in texts):
+            return "special_token"
         reasons = [self._text_reason(t) for t in texts]
         for wanted in ("blocklist", "dox_email", "dox_phone", "dox_address", "dox_ip", "identity_hate"):
             if wanted in reasons:
@@ -1316,14 +1365,51 @@ def build_jokes(proc: Processor, spool: Spool, raw_dir: Path, rng: random.Random
 
 # -- phase 4: Discord-Dialogues + image reactions ----------------------------
 
+_CHATML_BLOCK_RE = re.compile(r"<\|im_start\|>([a-z]+)\n(.*?)<\|im_end\|>", re.S)
+_CHATML_TRAILER_RE = re.compile(r"^(?:\s|<\|end_of_text\|>|<\|endoftext\|>)*$")
+
+
+def parse_chatml(raw: str) -> list[tuple[str, str]] | None:
+    """Discord-Dialogues' ChatML `text` -> [(role, body)], strictly.
+
+    Unlike `sft.sft_longform._chatml_turns` (which cuts a body at a stray `<|im_end|>`), this
+    returns None when anything other than whitespace / an end-of-text marker sits between
+    blocks, or a body itself contains a special-token string: such a row has a special token
+    mid-message and is dropped whole. System and unknown roles are skipped.
+    """
+    turns: list[tuple[str, str]] = []
+    pos = 0
+    for m in _CHATML_BLOCK_RE.finditer(raw):
+        if not _CHATML_TRAILER_RE.match(raw[pos:m.start()]):
+            return None
+        role, body = m.group(1), m.group(2).strip()
+        if has_special_token(body):
+            return None
+        if role in ("user", "assistant") and body:
+            turns.append((role, body))
+        pos = m.end()
+    if not _CHATML_TRAILER_RE.match(raw[pos:]):
+        return None
+    return turns
+
+
 def discord_dialogue_docs(proc: Processor, raw: str, *, min_vibe: float = DISCORD_MIN_VIBE,
                           min_targets: int = DISCORD_MIN_TARGETS) -> list:
-    """One Discord-Dialogues ChatML row -> docs, through the repo's vibe verdict first."""
-    from sft.sft_longform import _chatml_turns, rewrite_gifs
+    """One Discord-Dialogues ChatML row -> docs, through the repo's vibe verdict first.
+
+    The `text` column is ChatML (`<|im_start|>user\\n...<|im_end|>` blocks, maybe a trailing
+    `<|end_of_text|>`); `parse_chatml` turns it into (role, text) turns, which render as our
+    `user:` / `assistant:` lines. A special-token string inside any message drops the row.
+    """
+    from sft.sft_longform import rewrite_gifs
     from sft.vibe import conversation_verdict, trim_to_user_start
 
     proc.stats.conversations_in += 1
-    turns = trim_to_user_start(_chatml_turns(raw))
+    parsed = parse_chatml(raw)
+    if parsed is None:
+        proc.stats.drops["conv_special_token"] += 1
+        return []
+    turns = trim_to_user_start(parsed)
     judged = [(role, rewrite_gifs(text)[0]) for role, text in turns]
     verdict = conversation_verdict(judged, min_vibe=min_vibe, min_targets=min_targets, blocklist=None)
     if not verdict.ok:
@@ -1346,23 +1432,42 @@ def discord_dialogues_path() -> Path:
                                 revision=DISCORD_REVISION))
 
 
-def build_discord(proc: Processor, spool: Spool, limit: int | None = None) -> dict:
+def build_discord(proc: Processor, spool: Spool, ranges: Sequence[tuple[int, int | None]], *,
+                  min_vibe: float = DISCORD_MIN_VIBE, limit: int | None = None, tag: str = "discord") -> dict:
+    """Scan the given [start, end) row ranges of Discord-Dialogues, in order, until the spool cap."""
     import pyarrow.parquet as pq
 
     pf = pq.ParquetFile(discord_dialogues_path())
-    rows = 0
-    for batch in pf.iter_batches(batch_size=20_000, columns=["text"]):
-        for raw in batch.column(0).to_pylist():
-            rows += 1
-            spool.add(discord_dialogue_docs(proc, raw or ""))
-            if limit and rows >= limit:
+    scanned = 0
+    covered = []
+    for start, end in ranges:
+        end = pf.metadata.num_rows if end is None else min(end, pf.metadata.num_rows)
+        row = 0
+        last_row = start
+        for batch in pf.iter_batches(batch_size=20_000, columns=["text"]):
+            n = batch.num_rows
+            if row + n <= start:
+                row += n
+                continue
+            if row >= end:
                 break
-        if (limit and rows >= limit) or spool.full:
+            col = batch.column(0).to_pylist()
+            for k in range(max(0, start - row), min(n, end - row)):
+                scanned += 1
+                spool.add(discord_dialogue_docs(proc, col[k] or "", min_vibe=min_vibe))
+                last_row = row + k + 1
+                if limit and scanned >= limit:
+                    break
+            row += n
+            if scanned and scanned % 500_000 < 20_000:
+                log(f"  {tag}: {scanned:,} rows, {proc.stats.docs:,} docs, {proc.stats.tokens / 1e6:.1f}M tokens")
+            if (limit and scanned >= limit) or spool.full:
+                break
+        covered.append([start, last_row])
+        if (limit and scanned >= limit) or spool.full:
             break
-        if rows % 500_000 < 20_000:
-            log(f"  discord: {rows:,} rows, {proc.stats.docs:,} docs, {proc.stats.tokens / 1e6:.1f}M tokens")
-    return {"rows_scanned": rows, "revision": DISCORD_REVISION, "min_vibe": DISCORD_MIN_VIBE,
-            "min_targets": DISCORD_MIN_TARGETS}
+    return {"rows_scanned": scanned, "row_ranges_scanned": covered, "revision": DISCORD_REVISION,
+            "min_vibe": min_vibe, "min_targets": DISCORD_MIN_TARGETS}
 
 
 def build_image_reactions(proc: Processor, spool: Spool, n: int, rng: random.Random) -> dict:
@@ -1375,31 +1480,163 @@ def build_image_reactions(proc: Processor, spool: Spool, n: int, rng: random.Ran
     return {"generated": n, "captions": len(caption_pool())}
 
 
+# -- phase 2: CS2 chat (facedev0/cs2-chat-toxicity-5m, gated) -----------------
+
+CS2_REPO = "facedev0/cs2-chat-toxicity-5m"
+CS2_KEEP_LANGS = frozenset({"en", "neutral"})
+CS2_DROP_WINDOW_LABELS = frozenset({"hate", "sexual", "threat"})
+CS2_DOX_PLACEHOLDERS = ("<steamid>", "<email>", "<ip>", "<address>")
+
+
+class SourceUnavailable(RuntimeError):
+    """A source could not be fetched (e.g. a gated repo still answering 403)."""
+
+
+def cs2_files(raw_dir: Path, *, retry_seconds: float = 300, max_wait_seconds: float = 90 * 60) -> list[Path]:
+    """Download the CS2 parquet files, retrying a 403 (terms not accepted yet) every 5 min."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    deadline = time.time() + max_wait_seconds
+    while True:
+        try:
+            files = sorted(f for f in HfApi().list_repo_files(CS2_REPO, repo_type="dataset")
+                           if f.startswith("data/") and f.endswith(".parquet"))
+            return [Path(hf_hub_download(CS2_REPO, f, repo_type="dataset", local_dir=str(raw_dir / "cs2")))
+                    for f in files]
+        except Exception as exc:  # GatedRepoError (403) until the terms are accepted
+            msg = f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}"
+            if time.time() + retry_seconds > deadline:
+                raise SourceUnavailable(f"{CS2_REPO} unavailable after {max_wait_seconds / 60:.0f} min: {msg}")
+            log(f"cs2: {msg}; retry in {retry_seconds / 60:.0f} min")
+            time.sleep(retry_seconds)
+
+
+def cs2_text(text: str) -> str | None:
+    """CS2 privacy placeholders: `<player>` -> @user, `<link>` / `<number>` removed; dox markers -> None."""
+    if any(p in text for p in CS2_DOX_PLACEHOLDERS):
+        return None
+    if "[removed: personal info]" in text:
+        return ""
+    return text.replace("<player>", "@user").replace("<link>", " ").replace("<number>", " ")
+
+
+def cs2_match_docs(proc: Processor, turns: Sequence[dict]) -> list:
+    """One CS2 match -> docs: windows of 6-20 lines like CONDA; a window with any hate/sexual/threat
+    line (any language) is dropped; then only en/neutral lines are kept."""
+    docs = []
+    for win in chat_windows([(float(i), "", t) for i, t in enumerate(turns)], gap_seconds=float("inf")):
+        lines = [t for _, t in win]
+        proc.stats.conversations_in += 1
+        if any((t.get("label") or "") in CS2_DROP_WINDOW_LABELS for t in lines):
+            proc.stats.drops["conv_cs2_hate_sexual_threat"] += 1
+            continue
+        kept = []
+        dox = False
+        for t in lines:
+            if (t.get("lang") or "") not in CS2_KEEP_LANGS:
+                proc.stats.drops["msg_cs2_foreign"] += 1
+                continue
+            text = cs2_text(t.get("text") or "")
+            if text is None:
+                dox = True
+                break
+            m = proc.prepare(str(t.get("speaker") or "?"), text)
+            if m.text is not None:
+                kept.append((m.speaker, m.text))
+        if dox:
+            proc.stats.drops["conv_cs2_dox_placeholder"] += 1
+            continue
+        docs.extend(proc.finish(pick_frequent(kept, proc.min_assistant), count_in=False))
+    return docs
+
+
+def build_cs2(proc: Processor, spool: Spool, raw_dir: Path, wait_minutes: float = 90) -> dict:
+    import pyarrow.parquet as pq
+
+    files = cs2_files(raw_dir, max_wait_seconds=wait_minutes * 60)
+    matches = 0
+    for path in files:
+        for row in pq.read_table(path, columns=["id", "turns"]).to_pylist():
+            matches += 1
+            spool.add(cs2_match_docs(proc, row["turns"] or []))
+            if spool.full:
+                break
+        path.unlink()
+        if spool.full:
+            break
+    return {"matches": matches, "files": [p.name for p in files]}
+
+
 # ------------------------------------------------------------ finalize ---
 
+def verify_docs(tokens: np.ndarray, lens: np.ndarray, tokenizer: Tokenizer) -> tuple[np.ndarray, dict]:
+    """Which spooled docs are clean: no special/added id except the one final eos, and no
+    special-token *string* anywhere in the decoded text. Returns (keep mask, drop counts)."""
+    starts = np.concatenate([[0], np.cumsum(lens)[:-1]]).astype(np.int64)
+    ends = starts + lens - 1
+    keep = np.ones(len(lens), dtype=bool)
+    drops = collections.Counter()
+    bad_end = tokens[ends] != tokenizer.eos_id
+    keep &= ~bad_end
+    drops["doc_no_final_eos"] += int(bad_end.sum())
+    is_special = np.isin(tokens, tokenizer.special_ids)
+    is_special[ends] = False  # the final eos is the one allowed special id
+    doc_of = np.repeat(np.arange(len(lens)), lens)
+    bad = np.zeros(len(lens), dtype=bool)
+    bad[np.unique(doc_of[is_special])] = True
+    drops["doc_special_id"] += int((bad & keep).sum())
+    keep &= ~bad
+    if len(tokenizer.lt_ids):
+        has_lt = np.zeros(len(lens), dtype=bool)
+        has_lt[np.unique(doc_of[np.isin(tokens, tokenizer.lt_ids)])] = True
+        for d in np.nonzero(has_lt & keep)[0]:
+            text = tokenizer.decode(tokens[starts[d]:ends[d]])
+            if has_special_token(text):
+                keep[d] = False
+                drops["doc_special_string"] += 1
+    return keep, {k: v for k, v in drops.items() if v}
+
+
 def write_phase_shards(spool_dir: Path, out_dir: Path, phase: int, *, shard_tokens: int = SHARD_TOKENS,
-                       seed: int = SEED, vocab_size: int = MODEL_VOCAB_SIZE) -> dict:
-    """Shuffle all of a phase's spooled docs and write `shard_NNNN.npz` files."""
+                       seed: int = SEED, vocab_size: int = MODEL_VOCAB_SIZE, tokenizer: Tokenizer | None = None,
+                       max_tokens: int | None = None) -> dict:
+    """Verify, shuffle and (optionally) cap a phase's spooled docs, then write `shard_NNNN.npz` files.
+
+    With a tokenizer, every written shard is checked: no special id except one eos per document, at its end.
+    """
     parts = sorted((spool_dir / f"phase{phase}").glob("*.part*.npz"))
-    tok_list, mask_list, len_list = [], [], []
+    tok_list, mask_list, len_list, unit_list = [], [], [], []
     for p in parts:
+        unit = p.name.split(".part")[0]
         with np.load(p) as z:
             tok_list.append(z["tokens"])
             mask_list.append(z["mask"])
             len_list.append(z["doc_lens"])
+            unit_list.extend([unit] * len(z["doc_lens"]))
     phase_dir = out_dir / f"phase{phase}"
     phase_dir.mkdir(parents=True, exist_ok=True)
     for old in phase_dir.glob("shard_*.npz"):
         old.unlink()
     counts = np.zeros(vocab_size, dtype=np.int64)
     if not tok_list:
-        return {"shards": [], "tokens": 0, "docs": 0, "assistant_tokens": 0, "vocab_counts": counts}
+        return {"shards": [], "tokens": 0, "docs": 0, "assistant_tokens": 0, "vocab_counts": counts,
+                "final_drops": {}, "per_unit": {}}
     tokens = np.concatenate(tok_list)
     mask = np.concatenate(mask_list)
     lens = np.concatenate(len_list).astype(np.int64)
+    units = np.array(unit_list)
     del tok_list, mask_list
-    starts = np.concatenate([[0], np.cumsum(lens)[:-1]])
+    starts = np.concatenate([[0], np.cumsum(lens)[:-1]]).astype(np.int64)
+    final_drops: dict = {}
+    keep = np.ones(len(lens), dtype=bool)
+    if tokenizer is not None:
+        keep, final_drops = verify_docs(tokens, lens, tokenizer)
     perm = np.random.default_rng(seed + phase).permutation(len(lens))
+    perm = perm[keep[perm]]
+    if max_tokens is not None and int(lens[perm].sum()) > max_tokens:
+        cut = int(np.searchsorted(np.cumsum(lens[perm]), max_tokens, side="right"))
+        final_drops["doc_over_phase_cap"] = int(len(perm) - cut)
+        perm = perm[:cut]
     shards = []
     i = 0
     while i < len(perm):
@@ -1411,21 +1648,34 @@ def write_phase_shards(spool_dir: Path, out_dir: Path, phase: int, *, shard_toke
         total = int(sl.sum())
         doc_starts = np.concatenate([[0], np.cumsum(sl)[:-1]]).astype(np.int64)
         idx = np.repeat(ss - doc_starts, sl) + np.arange(total, dtype=np.int64)
-        st, sm = tokens[idx], mask[idx]
+        st, sm = tokens[idx].astype(np.uint32), mask[idx].astype(np.uint8)
+        if tokenizer is not None:
+            doc_ends = doc_starts + sl - 1
+            assert np.all(st[doc_ends] == tokenizer.eos_id), "a document does not end in <|endoftext|>"
+            assert int((st == tokenizer.eos_id).sum()) == len(sel), "<|endoftext|> is not exactly once per document"
+            assert int(np.isin(st, tokenizer.special_ids).sum()) == len(sel), "a special id other than eos survived"
         name = f"shard_{len(shards):04d}.npz"
-        np.savez(phase_dir / name, tokens=st.astype(np.uint32), mask=sm.astype(np.uint8), doc_starts=doc_starts)
+        np.savez(phase_dir / name, tokens=st, mask=sm, doc_starts=doc_starts)
         counts += np.bincount(st, minlength=vocab_size)[:vocab_size]
         shards.append({"file": f"phase{phase}/{name}", "tokens": total, "docs": int(len(sel)),
                        "assistant_tokens": int(sm.sum())})
         i = j
-    return {"shards": shards, "tokens": int(lens.sum()), "docs": int(len(lens)),
-            "assistant_tokens": int(mask.sum()), "vocab_counts": counts}
+    doc_assist = np.add.reduceat(mask.astype(np.int64), starts)
+    per_unit: dict[str, dict] = {}
+    for u in np.unique(units[perm]):
+        sel = perm[units[perm] == u]
+        per_unit[str(u)] = {"docs": int(len(sel)), "tokens": int(lens[sel].sum()),
+                            "assistant_tokens": int(doc_assist[sel].sum())}
+    return {"shards": shards, "tokens": int(lens[perm].sum()), "docs": int(len(perm)),
+            "assistant_tokens": int(doc_assist[perm].sum()), "vocab_counts": counts,
+            "final_drops": final_drops, "per_unit": per_unit}
 
 
 SOURCE_INFO = {
     "reddit": {"dataset": "open-index/arctic", "config": "comments+submissions", "license": "see dataset card (Reddit content)"},
     "minecraft": {"dataset": "declip/Minecraft-Server-Chat", "license": "cc0-1.0"},
     "conda": {"dataset": "https://github.com/usydnlp/CONDA", "license": "see repo"},
+    "cs2": {"dataset": CS2_REPO, "license": "cc-by-nc-4.0 (non-commercial)"},
     "bash": {"dataset": "Taranosaurus/bash-org-archive.com", "license": "unknown"},
     "roastme": {"dataset": "gus-gustavo/reddit_roastme", "license": "mit"},
     "jokes": {"dataset": "SocialGrep/one-million-reddit-jokes", "license": "see dataset card"},
@@ -1435,7 +1685,11 @@ SOURCE_INFO = {
 
 
 def source_of(unit: str) -> str:
-    return "reddit" if unit.startswith("reddit_") else unit
+    if unit.startswith("reddit_"):
+        return "reddit"
+    if unit.startswith("discord_dialogues"):
+        return "discord_dialogues"
+    return unit
 
 
 def phase_unit_stats(spool_dir: Path, phase: int) -> dict[str, dict]:
@@ -1445,8 +1699,10 @@ def phase_unit_stats(spool_dir: Path, phase: int) -> dict[str, dict]:
     return out
 
 
-def finalize(spool_dir: Path, out_dir: Path, phases: Sequence[int], tokenizer: Tokenizer) -> dict:
+def finalize(spool_dir: Path, out_dir: Path, phases: Sequence[int], tokenizer: Tokenizer, *,
+             phase_caps: dict[int, int] | None = None, notes: dict | None = None) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
+    phase_caps = phase_caps or {}
     counts = np.zeros(MODEL_VOCAB_SIZE, dtype=np.int64)
     manifest = {
         "format_version": FORMAT_VERSION,
@@ -1459,30 +1715,43 @@ def finalize(spool_dir: Path, out_dir: Path, phases: Sequence[int], tokenizer: T
         "document_format": "turn lines 'user: <text>' / 'assistant: <text>' joined by '\\n', then <|endoftext|>",
         "mask": "1 on tokens overlapping an assistant turn's text (incl. its trailing newline) and on the eos "
                 "after a final assistant turn; 0 elsewhere (role prefixes, user turns)",
+        "special_tokens": "message text is tokenized with encode_special_tokens=True and special-token strings are "
+                          "filtered out; the only special id in a document is its final <|endoftext|> (asserted "
+                          "for every shard)",
         "arrays": {"tokens": "uint32", "mask": "uint8", "doc_starts": "int64 (offsets into tokens)"},
         "subreddit_allowlist": list(SUBREDDIT_ALLOWLIST),
+        "discord_dialogues": {"min_vibe": DISCORD_MIN_VIBE, "min_targets": DISCORD_MIN_TARGETS,
+                              "revision": DISCORD_REVISION},
         "seed": SEED,
         "created": datetime.now().isoformat(timespec="seconds"),
         "phases": {},
         "sources": {},
+        "notes": notes or {},
     }
     for phase in phases:
         log(f"finalize phase {phase}")
-        res = write_phase_shards(spool_dir, out_dir, phase)
+        res = write_phase_shards(spool_dir, out_dir, phase, tokenizer=tokenizer, max_tokens=phase_caps.get(phase))
         counts += res.pop("vocab_counts")
+        per_unit = res.pop("per_unit")
         units = phase_unit_stats(spool_dir, phase)
         by_source: dict[str, dict] = {}
         for unit, st in units.items():
             src = source_of(unit)
-            agg = by_source.setdefault(src, {"units": [], "conversations_in": 0, "conversations_kept": 0, "docs": 0,
-                                             "tokens": 0, "assistant_tokens": 0})
+            agg = by_source.setdefault(src, {"units": [], "conversations_in": 0, "conversations_kept": 0,
+                                             "spooled_docs": 0, "spooled_tokens": 0, "docs": 0, "tokens": 0,
+                                             "assistant_tokens": 0})
             agg["units"].append(unit)
-            for k in ("conversations_in", "conversations_kept", "docs", "tokens", "assistant_tokens"):
+            for k in ("conversations_in", "conversations_kept"):
                 agg[k] += st.get(k, 0)
+            agg["spooled_docs"] += st.get("docs", 0)
+            agg["spooled_tokens"] += st.get("tokens", 0)
+            for k in ("docs", "tokens", "assistant_tokens"):  # what is actually in the shards
+                agg[k] += per_unit.get(unit, {}).get(k, 0)
             manifest["sources"].setdefault(src, dict(SOURCE_INFO.get(src, {}), phase=phase))
         manifest["phases"][str(phase)] = {
             **res,
             "target_tokens": PHASE_TARGET_TOKENS[phase],
+            "cap_tokens": phase_caps.get(phase),
             "min_assistant_turns": PHASE_MIN_ASSISTANT[phase],
             "sources": by_source,
             "units": units,
@@ -1493,36 +1762,73 @@ def finalize(spool_dir: Path, out_dir: Path, phases: Sequence[int], tokenizer: T
     return manifest
 
 
+def check_shards(out_dir: Path, manifest: dict, tokenizer: Tokenizer) -> dict:
+    """Re-read every finished shard and assert the special-token invariants. Returns a summary."""
+    eos = tokenizer.eos_id
+    banned = np.array([i for i in tokenizer.special_ids if i != eos], dtype=np.int64)
+    chatml = np.array([i for i in (151644, 151645) if i != eos], dtype=np.int64)
+    summary = {"shards": 0, "docs": 0, "tokens": 0, "im_start_or_im_end_ids": 0, "other_special_ids": 0,
+               "eos_total": 0, "docs_not_ending_in_eos": 0}
+    for ph in manifest["phases"].values():
+        for sh in ph["shards"]:
+            with np.load(out_dir / sh["file"]) as z:
+                t, ds = z["tokens"], z["doc_starts"]
+            ends = np.append(ds[1:], len(t)) - 1
+            summary["shards"] += 1
+            summary["docs"] += len(ds)
+            summary["tokens"] += len(t)
+            summary["im_start_or_im_end_ids"] += int(np.isin(t, chatml).sum())
+            summary["other_special_ids"] += int(np.isin(t, banned).sum())
+            summary["eos_total"] += int((t == eos).sum())
+            summary["docs_not_ending_in_eos"] += int((t[ends] != eos).sum())
+    assert summary["im_start_or_im_end_ids"] == 0, summary
+    assert summary["other_special_ids"] == 0, summary
+    assert summary["eos_total"] == summary["docs"], summary
+    assert summary["docs_not_ending_in_eos"] == 0, summary
+    return summary
+
+
 # ------------------------------------------------------------ report ---
 
 def write_report(out_dir: Path, manifest: dict, tokenizer: Tokenizer, *, notes: Sequence[str] = (),
-                 samples: int = 15, max_chars: int = 600, seed: int = SEED) -> Path:
+                 shard_check: dict | None = None, samples: int = 15, max_chars: int = 600, seed: int = SEED) -> Path:
     rng = np.random.default_rng(seed)
     L = [f"# booper-unhinged data report ({manifest['format_version']})", "",
          f"Built {manifest['created']}. Tokenizer `{manifest['tokenizer']}` (eos `{manifest['eos_token']}` = "
          f"{manifest['eos_id']}). Max doc {manifest['max_doc_tokens']} tokens. Total "
-         f"**{manifest['total_tokens']:,}** tokens.", ""]
-    if notes:
-        L += ["## Notes", ""] + [f"- {n}" for n in notes] + [""]
-    L += ["## Phases", "", "| phase | target | tokens | docs | assistant tokens | shards |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
+         f"**{manifest['total_tokens']:,}** tokens in the shards.", ""]
+    all_notes = list(notes) + [f"{k}: {v}" for k, v in (manifest.get("notes") or {}).items()]
+    if all_notes:
+        L += ["## Notes", ""] + [f"- {n}" for n in all_notes] + [""]
+    L += ["## Phases", "", "Token counts are what is in the shards (after the final verification and the phase cap).", "",
+          "| phase | budget | tokens | docs | assistant tokens | shards |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for ph, p in manifest["phases"].items():
-        L.append(f"| {ph} | {p['target_tokens'] / 1e6:.0f}M | {p['tokens']:,} | {p['docs']:,} | {p['assistant_tokens']:,} | {len(p['shards'])} |")
-    L += ["", "## Sources", "", "| phase | source | conversations in | conversations kept | docs | tokens | assistant tokens |",
-          "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+        L.append(f"| {ph} | {p['target_tokens'] / 1e6:.0f}M | {p['tokens']:,} | {p['docs']:,} | "
+                 f"{p['assistant_tokens']:,} | {len(p['shards'])} |")
+    L += ["", "## Sources", "",
+          "| phase | source | conversations in | conversations kept | spooled docs | spooled tokens | docs in shards | "
+          "tokens in shards | assistant tokens |",
+          "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for ph, p in manifest["phases"].items():
         for src, s in p["sources"].items():
-            L.append(f"| {ph} | {src} | {s['conversations_in']:,} | {s['conversations_kept']:,} | {s['docs']:,} | "
-                     f"{s['tokens']:,} | {s['assistant_tokens']:,} |")
+            L.append(f"| {ph} | {src} | {s['conversations_in']:,} | {s['conversations_kept']:,} | {s['spooled_docs']:,} | "
+                     f"{s['spooled_tokens']:,} | {s['docs']:,} | {s['tokens']:,} | {s['assistant_tokens']:,} |")
     L += ["", "## Filter drops", "",
           "`msg_*` counts messages, `conv_*` conversations (chains / windows / rows), `thread_*` Reddit threads, "
-          "`src_*` rows removed by a source-level rule before rendering, `doc_*` tokenized docs, `info_*` is not a drop.", ""]
+          "`src_*` rows removed by a source-level rule before rendering, `doc_*` tokenized docs, `info_*` is not a drop. "
+          "`final` is the finalize step: docs failing the special-token verification, and docs over the phase cap.", ""]
     for ph, p in manifest["phases"].items():
         for unit, st in p["units"].items():
             drops = st.get("drops", {})
-            if not drops:
-                continue
-            L.append(f"**phase {ph} / {unit}**: " + ", ".join(f"{k} {v:,}" for k, v in drops.items()))
-            L.append("")
+            if drops:
+                L += [f"**phase {ph} / {unit}**: " + ", ".join(f"{k} {v:,}" for k, v in drops.items()), ""]
+        if p.get("final_drops"):
+            L += [f"**phase {ph} / final**: " + ", ".join(f"{k} {v:,}" for k, v in p["final_drops"].items()), ""]
+    if shard_check:
+        L += ["## Special-token check over the finished shards", "",
+              ", ".join(f"{k} {v:,}" for k, v in shard_check.items()),
+              "", "`<|im_start|>`/`<|im_end|>` ids never occur, no other added/special id occurs, and "
+              "`<|endoftext|>` occurs exactly once per document, as its last token.", ""]
     L += ["## Samples", "", f"{samples} random documents per phase, decoded from the final shards, truncated to "
           f"{max_chars} chars.", ""]
     for ph, p in manifest["phases"].items():
@@ -1553,7 +1859,7 @@ def make_processor(tokenizer: Tokenizer, block: FastBlocklist, deduper: Deduper,
     return Processor(tokenizer, blocklist=block, deduper=deduper, min_assistant=PHASE_MIN_ASSISTANT[phase], stats=Stats())
 
 
-def run_unit(name: str, phase: int, spool_dir: Path, tokenizer, block, deduper, fn, *, max_tokens=None) -> dict:
+def run_unit(name: str, phase: int, spool_dir: Path, tokenizer, block, deduper, fn, *, max_tokens=None) -> dict | None:
     done = unit_done(spool_dir, phase, name)
     if done is not None:
         log(f"{name}: done already ({done['tokens']:,} tokens)")
@@ -1562,11 +1868,31 @@ def run_unit(name: str, phase: int, spool_dir: Path, tokenizer, block, deduper, 
     proc = make_processor(tokenizer, block, deduper, phase)
     spool = Spool(spool_dir / f"phase{phase}", name, tokenizer, proc.stats, max_tokens=max_tokens)
     t0 = time.time()
-    extra = fn(proc, spool) or {}
+    try:
+        extra = fn(proc, spool) or {}
+    except SourceUnavailable as exc:
+        (spool_dir / f"phase{phase}" / f"{name}.unavailable").write_text(str(exc))
+        for p in (spool_dir / f"phase{phase}").glob(f"{name}.part*.npz"):
+            p.unlink()
+        log(f"{name}: SKIPPED, {exc}")
+        return None
     extra["seconds"] = round(time.time() - t0, 1)
     meta = spool.close(extra)
+    (spool_dir / f"phase{phase}" / f"{name}.unavailable").unlink(missing_ok=True)
     log(f"{name}: {meta['docs']:,} docs, {meta['tokens']:,} tokens in {extra['seconds']}s")
     return meta
+
+
+ALL_UNITS = ("reddit", "minecraft", "conda", "cs2", "bash", "roastme", "jokes",
+             "discord_dialogues_a", "discord_dialogues_b", "image_reactions")
+UNIT_PHASE = {"reddit": 1, "minecraft": 2, "conda": 2, "cs2": 2, "bash": 3, "roastme": 3, "jokes": 3,
+              "discord_dialogues_a": 4, "discord_dialogues_b": 4, "image_reactions": 4}
+# Discord-Dialogues, split into two units that can run in parallel. Each reads rows past
+# longctx-v2's (6,701,929+) or inside its range, before the head longctx-v1 used.
+DISCORD_UNIT_RANGES = {
+    "discord_dialogues_a": [(DISCORD_LONGCTX_V2_END, None), (DISCORD_LONGCTX_V1_END, 3_467_959)],
+    "discord_dialogues_b": [(3_467_959, DISCORD_LONGCTX_V2_END), (0, DISCORD_LONGCTX_V1_END)],
+}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1574,13 +1900,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     home = Path.home() / "booper-unhinged"
     ap.add_argument("--out", type=Path, default=home / "data")
     ap.add_argument("--work", type=Path, default=home / "work", help="raw downloads, caches and spools (deleted after use)")
-    ap.add_argument("--phases", default="1,2,3,4")
+    ap.add_argument("--units", default=",".join(ALL_UNITS),
+                    help="source units to build, in order (run disjoint sets in parallel processes)")
+    ap.add_argument("--phases", default="1,2,3,4", help="phases to finalize")
     ap.add_argument("--reddit-months", default=",".join(REDDIT_DEFAULT_MONTHS))
     ap.add_argument("--reddit-target", type=float, default=PHASE_TARGET_TOKENS[1])
     ap.add_argument("--reddit-max-files", type=int, default=None, help="debug: shards per month")
-    ap.add_argument("--discord-limit", type=int, default=None, help="debug: rows")
+    ap.add_argument("--discord-limit", type=int, default=None, help="debug: rows per discord unit")
     ap.add_argument("--minecraft-limit", type=int, default=None, help="debug: messages")
-    ap.add_argument("--phase3-caps", default="roastme=4500000,jokes=5000000")
+    ap.add_argument("--caps", default="roastme=4500000,jokes=5000000,cs2=35000000,"
+                                      "discord_dialogues_a=44250000,discord_dialogues_b=44250000",
+                    help="per-unit token caps")
+    ap.add_argument("--cs2-wait-minutes", type=float, default=90)
     ap.add_argument("--skip-build", action="store_true", help="only finalize/report from existing spools")
     ap.add_argument("--no-finalize", action="store_true")
     ap.add_argument("--keep-spool", action="store_true")
@@ -1594,67 +1925,82 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         import pyarrow as pa
 
-        pa.set_cpu_count(3)
-        pa.set_io_thread_count(3)
+        threads = int(os.environ.get("OMP_NUM_THREADS", "3"))
+        pa.set_cpu_count(threads)
+        pa.set_io_thread_count(threads)
     except Exception:
         pass
 
-    phases = [int(p) for p in args.phases.split(",") if p]
     raw_dir, spool_dir, cache = args.work / "raw", args.work / "spool", args.work / "cache"
     for d in (raw_dir, spool_dir, cache):
         d.mkdir(parents=True, exist_ok=True)
     tokenizer = Tokenizer.load()
     block = FastBlocklist()
     deduper = Deduper()
-    rng = random.Random(SEED)
-    caps = dict(kv.split("=") for kv in args.phase3_caps.split(",") if kv)
+    caps = {k: int(v) for k, v in (kv.split("=") for kv in args.caps.split(",") if kv)}
+
+    def cap(unit):
+        return caps.get(unit) or None
+
+    builders: dict[str, Callable] = {
+        "minecraft": lambda proc, spool: build_minecraft(proc, spool, raw_dir, args.minecraft_limit),
+        "conda": lambda proc, spool: build_conda(proc, spool, raw_dir),
+        "cs2": lambda proc, spool: build_cs2(proc, spool, raw_dir, args.cs2_wait_minutes),
+        "bash": lambda proc, spool: build_bash(proc, spool, raw_dir),
+        "roastme": lambda proc, spool: build_roastme(proc, spool, raw_dir, random.Random(SEED + 3)),
+        "jokes": lambda proc, spool: build_jokes(proc, spool, raw_dir, random.Random(SEED + 4)),
+    }
+    for unit, ranges in DISCORD_UNIT_RANGES.items():
+        builders[unit] = (lambda r, u: lambda proc, spool: build_discord(proc, spool, r, limit=args.discord_limit, tag=u))(
+            ranges, unit)
 
     if not args.skip_build:
-        if 1 in phases:
-            months = [m for m in args.reddit_months.split(",") if m]
-            total = 0
-            for i, month in enumerate(months):
-                if total >= args.reddit_target:
-                    break
-                prev = months[i - 1] if i else None
-                meta = run_unit(
-                    f"reddit_{month}", 1, spool_dir, tokenizer, block, deduper,
-                    lambda proc, spool, m=month, p=prev: build_reddit_month(
-                        m, p, proc=proc, spool=spool, raw_dir=raw_dir, cache=cache, max_files=args.reddit_max_files),
-                    max_tokens=int(args.reddit_target - total),
-                )
-                total += meta["tokens"]
-                # the month's comment cache is no longer needed; keep submissions for the next month's lookups
-                for stale in cache.glob(f"comments_{month}.parquet"):
-                    stale.unlink()
-                if prev:
-                    for stale in cache.glob(f"submissions_{prev}.parquet"):
+        for unit in [u for u in args.units.split(",") if u]:
+            phase = UNIT_PHASE[unit]
+            if unit == "reddit":
+                months = [m for m in args.reddit_months.split(",") if m]
+                total = 0
+                for i, month in enumerate(months):
+                    if total >= args.reddit_target:
+                        break
+                    prev = months[i - 1] if i else None
+                    meta = run_unit(
+                        f"reddit_{month}", 1, spool_dir, tokenizer, block, deduper,
+                        lambda proc, spool, m=month, p=prev: build_reddit_month(
+                            m, p, proc=proc, spool=spool, raw_dir=raw_dir, cache=cache, max_files=args.reddit_max_files),
+                        max_tokens=int(args.reddit_target - total),
+                    )
+                    total += meta["tokens"] if meta else 0
+                    for stale in cache.glob(f"comments_{month}.parquet"):
                         stale.unlink()
-        if 2 in phases:
-            run_unit("minecraft", 2, spool_dir, tokenizer, block, deduper,
-                     lambda proc, spool: build_minecraft(proc, spool, raw_dir, args.minecraft_limit))
-            run_unit("conda", 2, spool_dir, tokenizer, block, deduper,
-                     lambda proc, spool: build_conda(proc, spool, raw_dir))
-        if 3 in phases:
-            run_unit("bash", 3, spool_dir, tokenizer, block, deduper, lambda proc, spool: build_bash(proc, spool, raw_dir))
-            run_unit("roastme", 3, spool_dir, tokenizer, block, deduper,
-                     lambda proc, spool: build_roastme(proc, spool, raw_dir, random.Random(SEED + 3)),
-                     max_tokens=int(caps.get("roastme", 0)) or None)
-            run_unit("jokes", 3, spool_dir, tokenizer, block, deduper,
-                     lambda proc, spool: build_jokes(proc, spool, raw_dir, random.Random(SEED + 4)),
-                     max_tokens=int(caps.get("jokes", 0)) or None)
-        if 4 in phases:
-            dd = run_unit("discord_dialogues", 4, spool_dir, tokenizer, block, deduper,
-                          lambda proc, spool: build_discord(proc, spool, args.discord_limit))
-            n_img = int(round(dd["docs"] * IMAGE_REACTION_FRAC / (1 - IMAGE_REACTION_FRAC)))
-            run_unit("image_reactions", 4, spool_dir, tokenizer, block, deduper,
-                     lambda proc, spool: build_image_reactions(proc, spool, n_img, random.Random(SEED + 5)))
+                    if prev:
+                        for stale in cache.glob(f"submissions_{prev}.parquet"):
+                            stale.unlink()
+            elif unit == "image_reactions":
+                dd_docs = 0
+                for u in DISCORD_UNIT_RANGES:
+                    done = unit_done(spool_dir, 4, u)
+                    if done is None:
+                        raise SystemExit(f"image_reactions needs {u} to be built first")
+                    dd_docs += done["docs"]
+                n_img = int(round(dd_docs * IMAGE_REACTION_FRAC / (1 - IMAGE_REACTION_FRAC)))
+                run_unit(unit, 4, spool_dir, tokenizer, block, deduper,
+                         lambda proc, spool: build_image_reactions(proc, spool, n_img, random.Random(SEED + 5)))
+            else:
+                run_unit(unit, phase, spool_dir, tokenizer, block, deduper, builders[unit], max_tokens=cap(unit))
 
     if args.no_finalize:
         return 0
-    manifest = finalize(spool_dir, args.out, phases, tokenizer)
-    report = write_report(args.out, manifest, tokenizer, notes=args.note)
-    log(f"wrote {report}")
+    phases = [int(p) for p in args.phases.split(",") if p]
+    notes = {}
+    for p in spool_dir.glob("phase*/*.unavailable"):
+        notes[f"{p.stem} skipped"] = p.read_text().strip()
+    manifest = finalize(spool_dir, args.out, phases, tokenizer, phase_caps=dict(PHASE_TARGET_TOKENS), notes=notes)
+    shard_check = check_shards(args.out, manifest, tokenizer)
+    manifest["shard_check"] = shard_check
+    (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    report = write_report(args.out, manifest, tokenizer, notes=args.note, shard_check=shard_check)
+    log(f"wrote {report}; shard check {shard_check}")
     if not args.keep_spool:
         for p in spool_dir.glob("phase*/*.npz"):
             p.unlink()

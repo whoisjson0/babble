@@ -7,6 +7,7 @@ inference tuning), see [`BENCHMARKS.md`](../../BENCHMARKS.md) and
 [`CPU_INFERENCE.md`](../../CPU_INFERENCE.md) at the repo root.
 
 - [GQA_LOWRANK_2026-12-09.md](GQA_LOWRANK_2026-12-09.md) (2026-12-09) — native-engine GQA + low-rank head, KV-pooling / SVD conversions of the live model with a short Discord-only distillation; up to 2.1x long-context decode, but every variant roughly halves QA accuracy at this budget, so nothing promoted.
+- [LR512_PROMOTE_2026-12-09.md](LR512_PROMOTE_2026-12-09.md) (2026-12-09) — rank-512 low-rank head re-fitted on 30M tokens (Discord + public QA mix) on the Mac GPU; 95% top-1, QA 16.0 vs 16.9, +7–13% best-of-4 decode; promoted live.
 - [MULTITURN_V1_PROMOTE_2026-09-04.md](MULTITURN_V1_PROMOTE_2026-09-04.md) (2026-09-04) — multi-turn training, conversational review, live activation, artifact hashes, benchmark interpretation, and rollback.
 - [BOOPER_REGRESSION_2026_08_20.md](BOOPER_REGRESSION_2026_08_20.md) (2026-08-20) — root-cause investigation into an apparent quality regression in booper's samples, traced to the corpus-only pretrain pivot rather than "more data made it worse."
 - [STORY_V2_PROMOTE.md](STORY_V2_PROMOTE.md) (2026-08-30) — promotion record for typer-org/booper-story-v2 (v1 continued on writingprompts/smoltalk/no_robots×2/Discord), with mix, val, sha256s, honest assessment, rollback.

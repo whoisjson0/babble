@@ -107,6 +107,7 @@ _BOT_RE = re.compile(
     r"\bremindme!|\bupvote this comment\b|has been removed for|your (?:post|comment|submission) has been removed",
     re.I,
 )
+_DIGIT_RE = re.compile(r"\d")
 _BOT_AUTHOR_RE = re.compile(r"^(?:automoderator|.*bot|.*_bot|.*-bot)$", re.I)
 
 # doxxing
@@ -199,26 +200,48 @@ def strip_urls(text: str) -> str:
     return _WS_RE.sub(" ", _URL_RE.sub(" ", text)).strip()
 
 
-def name_pattern(names: Iterable[str]) -> re.Pattern | None:
-    """A case-insensitive whole-word pattern for usernames (and their de-numbered stems)."""
+_NAME_TOKEN_RE = re.compile(r"(?<![\w@])[\w-]+(?:\.[\w-]+)*")
+
+
+class NameScrubber:
+    """Replaces known usernames (case-insensitive, whole token) with a replacement.
+
+    Single-token names are a set lookup per word, so a Reddit megathread with
+    thousands of participants costs the same per message as a two-person
+    chat. Names containing spaces (CONDA, some IRC formats) use a small regex.
+    """
+
+    def __init__(self, forms: set[str]):
+        self.single = {f for f in forms if " " not in f}
+        multi = sorted((f for f in forms if " " in f), key=len, reverse=True)
+        self.multi = (re.compile(r"(?<![\w@])(?:" + "|".join(re.escape(f) for f in multi) + r")(?!\w)", re.I)
+                      if multi else None)
+
+    def sub(self, repl: str, text: str) -> str:
+        if self.multi is not None:
+            text = self.multi.sub(repl, text)
+        if self.single:
+            text = _NAME_TOKEN_RE.sub(lambda m: repl if m.group(0).lower() in self.single else m.group(0), text)
+        return text
+
+
+def name_pattern(names: Iterable[str]) -> NameScrubber | None:
+    """A scrubber for usernames (and their de-numbered stems)."""
     forms: set[str] = set()
     for name in names:
         if not name or name.startswith("["):
             continue
-        name = name.strip()
+        name = " ".join(name.split())
         if len(name) >= 3:
             forms.add(name.lower())
         stem = re.sub(r"[\d_\-.]+$", "", name)
         stem = re.sub(r"^[\d_\-.]+", "", stem)
         if len(stem) >= 4 and stem.lower() != name.lower():
             forms.add(stem.lower())
-    if not forms:
-        return None
-    alts = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
-    return re.compile(rf"(?<![\w@])(?:{alts})(?!\w)", re.I)
+    return NameScrubber(forms) if forms else None
 
 
-def scrub_mentions(text: str, names: re.Pattern | None = None) -> str:
+def scrub_mentions(text: str, names: NameScrubber | None = None) -> str:
     """@mentions, u/names, Discord mention markup and known usernames -> `@user`."""
     text = _DISCORD_MENTION_RE.sub("@user", text)
     text = _REDDIT_USER_RE.sub("@user", text)
@@ -233,8 +256,9 @@ def is_bot_spam(text: str, author: str | None = None) -> bool:
         return True
     if _BOT_RE.search(text):
         return True
-    digits = sum(ch.isdigit() for ch in text)
-    return len(text) >= 12 and digits / len(text) > 0.6
+    if len(text) < 12:
+        return False
+    return len(_DIGIT_RE.findall(text)) / len(text) > 0.6
 
 
 def dox_reason(text: str) -> str | None:
@@ -587,7 +611,7 @@ class Processor:
         speaker: str,
         text: str | None,
         *,
-        names: re.Pattern | None = None,
+        names: NameScrubber | None = None,
         author: str | None = None,
         markdown: bool = False,
         gifs: bool = True,
@@ -625,18 +649,26 @@ class Processor:
         return Msg(speaker, None, reason)
 
     # -- conversations
+    def _text_reason(self, text: str) -> str | None:
+        """Per-message conversation-killers, cached (Reddit context comments repeat across chains)."""
+        cache = self.__dict__.setdefault("_reason_cache", {})
+        if text in cache:
+            return cache[text]
+        reason = "blocklist" if self.block.hit(text) else dox_reason(text)
+        if reason is None and identity_hate(text):
+            reason = "identity_hate"
+        if len(cache) > 500_000:
+            cache.clear()
+        cache[text] = reason
+        return reason
+
     def check_turns(self, turns: Sequence[tuple[str, str]], *, strict_sexual: bool = False,
                     extra: Callable[[Sequence[tuple[str, str]]], str | None] | None = None) -> str | None:
         texts = [t for _, t in turns]
-        for t in texts:
-            if self.block.hit(t):
-                return "blocklist"
-        for t in texts:
-            r = dox_reason(t)
-            if r:
-                return r
-        if any(identity_hate(t) for t in texts):
-            return "identity_hate"
+        reasons = [self._text_reason(t) for t in texts]
+        for wanted in ("blocklist", "dox_email", "dox_phone", "dox_address", "dox_ip", "identity_hate"):
+            if wanted in reasons:
+                return wanted
         if minor_sexual(texts, strict=strict_sexual):
             return "minor_sexual" if not strict_sexual else "minor_sexual_or_teen_sexual"
         if extra is not None:
@@ -1025,7 +1057,7 @@ def chat_windows(messages: Sequence[tuple[float, str, str]], *, gap_seconds: flo
     yield from emit(session)
 
 
-def chat_window_docs(proc: Processor, window: Sequence[tuple[str, str]], names: re.Pattern | None) -> list:
+def chat_window_docs(proc: Processor, window: Sequence[tuple[str, str]], names: NameScrubber | None) -> list:
     msgs = []
     for speaker, text in window:
         m = proc.prepare(speaker, text, names=names)

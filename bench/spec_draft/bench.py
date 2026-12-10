@@ -91,6 +91,7 @@ def main():
     ap.add_argument("--data", required=True)
     ap.add_argument("--prompts", type=int, default=30)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--draft-threads", type=int, default=0, help="drafter threads (0 = --threads)")
     ap.add_argument("--n", type=int, default=1, help="streams per reply (live serves best-of-4)")
     ap.add_argument("--max-new", type=int, default=256)
     ap.add_argument("--long", type=int, default=1536)
@@ -106,7 +107,7 @@ def main():
     bos, sep, eos = (tok.token_to_id(t) for t in ("<bos>", "<sep>", "<eos>"))
     nl = tok.encode("\n", add_special_tokens=False).ids[-1]
     short, long = prompts(Path(args.data), args.prompts, args.long, bos, sep, nl)
-    models = {f"d{i}": DraftModel(p, threads=args.threads, vocab=eng.cfg.vocab) for i, p in enumerate(args.draft)}
+    models = {f"d{i}": DraftModel(p, threads=args.draft_threads or args.threads, vocab=eng.cfg.vocab) for i, p in enumerate(args.draft)}
 
     def make(mode: str):
         """none | ngram<K> | draft[i]-<s|a><K>-t<tau>[-w<window>]  (s: sampled q, a: argmax; window default 64)"""

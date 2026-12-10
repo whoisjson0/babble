@@ -1047,9 +1047,10 @@ class NativeGenerator(LeanGenerator):
 
         The draft directory (``draft.safetensors`` + ``draft.json``) comes from
         `BABBLE_NATIVE_SPEC_DRAFT` or ``<model dir>/spec-draft``.
-        `BABBLE_NATIVE_SPEC_K` is the most drafts per step (default 5),
+        `BABBLE_NATIVE_SPEC_K` is the most drafts per step (default 4),
         `BABBLE_NATIVE_SPEC_TAU` the adaptive-k stop threshold on the running
-        product of proposal probabilities (default 0.25; 0 = always k), and
+        product of proposal probabilities (default 0 = always k),
+        `BABBLE_NATIVE_SPEC_THREADS` the draft's own thread count (default 2), and
         `BABBLE_NATIVE_SPEC_SAMPLED=0` proposes argmax drafts instead of
         sampling them from the draft's warped distribution, and
         `BABBLE_NATIVE_SPEC_WINDOW` is how many trailing prompt tokens the
@@ -1063,9 +1064,10 @@ class NativeGenerator(LeanGenerator):
             except ValueError:
                 return cast(default)
 
-        k = max(1, min(16, num("BABBLE_NATIVE_SPEC_K", 5, int)))
-        tau = max(0.0, num("BABBLE_NATIVE_SPEC_TAU", 0.25, float))
+        k = max(1, min(16, num("BABBLE_NATIVE_SPEC_K", 4, int)))
+        tau = max(0.0, num("BABBLE_NATIVE_SPEC_TAU", 0.0, float))
         window = max(0, num("BABBLE_NATIVE_SPEC_WINDOW", 64, int))
+        threads = max(1, min(self.engine.threads, num("BABBLE_NATIVE_SPEC_THREADS", 2, int)))
         sampled = os.environ.get("BABBLE_NATIVE_SPEC_SAMPLED", "1").strip().lower() not in {"0", "false", "no", "off"}
         path = Path(os.environ.get("BABBLE_NATIVE_SPEC_DRAFT", "").strip() or (model_dir / "spec-draft"))
         if not (path / "draft.json").is_file():
@@ -1073,12 +1075,12 @@ class NativeGenerator(LeanGenerator):
         try:
             from .specdraft import load_drafter
 
-            drafter = load_drafter(path, threads=self.engine.threads, vocab=self.engine.cfg.vocab, sampled=sampled, tau=tau,
+            drafter = load_drafter(path, threads=threads, vocab=self.engine.cfg.vocab, sampled=sampled, tau=tau,
                                     window=window)
         except Exception as exc:  # a bad draft must not take serving down
             return None, 0, f"off (unusable draft model {path}: {type(exc).__name__}: {exc})"
         mode = "sampled" if sampled else "argmax"
-        return drafter, k, f"draft k<={k} tau={tau} window={window} {mode} model={path}"
+        return drafter, k, f"draft k<={k} tau={tau} window={window} threads={threads} {mode} model={path}"
 
     def benchmark_metadata(self) -> dict[str, object]:
         opts = [

@@ -546,3 +546,35 @@ def test_state_survives_a_restart(settings, brain, log, unhinged_gen):
 def test_a_corrupt_state_file_means_off(settings, brain, log):
     settings.unhinged_path.write_text("{not json")
     assert not UnhingedMode(settings, log, brain).enabled(GUILD)
+
+
+def test_preload_does_nothing_when_no_guild_has_it_on(settings, brain, log, unhinged_gen):
+    settings.unhinged_model_dir = "/models/unhinged"
+    loads = []
+    mode = UnhingedMode(settings, log, brain, loader=lambda d, log=None: loads.append(d) or unhinged_gen)
+    assert mode.preload() == {"generator": False, "captioner": False}
+    assert loads == []
+
+
+def test_preload_loads_the_model_after_a_restart_when_a_guild_has_it_on(settings, brain, log, unhinged_gen, read_log):
+    settings.unhinged_model_dir = "/models/unhinged"
+    first = UnhingedMode(settings, log, brain, loader=loader_for(unhinged_gen))
+    assert first.enable(GUILD, Chan(True), "u", ADMIN).ok
+    loads = []
+    restarted = UnhingedMode(settings, log, brain, loader=lambda d, log=None: loads.append(d) or unhinged_gen)
+    assert restarted.preload()["generator"] is True
+    assert loads == ["/models/unhinged"]
+    onboard(brain)
+    say(restarted, chan=Chan(True))
+    assert loads == ["/models/unhinged"]  # resident: the reply reused it
+    assert any(e.get("event") == "unhinged.preloaded" for e in read_log())
+
+
+def test_preload_warms_the_captioner_when_enabled(settings, brain, log, unhinged_gen):
+    settings.unhinged_model_dir = "/models/unhinged"
+    mode = UnhingedMode(settings, log, brain, loader=loader_for(unhinged_gen))
+    mode.state.set(GUILD, True)
+    warmed = []
+    mode._captioner = SimpleNamespace(_warm=lambda: warmed.append(1) or True)
+    assert mode.preload() == {"generator": True, "captioner": True}
+    assert warmed == [1]

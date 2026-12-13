@@ -153,6 +153,10 @@ class UnhingedState:
         with self._lock:
             return bool(self._guilds.get(self.ids.guild(guild_id), {}).get("enabled"))
 
+    def any_enabled(self) -> bool:
+        with self._lock:
+            return any(v.get("enabled") for v in self._guilds.values())
+
     def set(self, guild_id: object, enabled: bool) -> None:
         key = self.ids.guild(guild_id)
         with self._lock:
@@ -248,6 +252,32 @@ class UnhingedMode:
                 raise UnhingedUnavailable(f"{type(exc).__name__}: {exc}") from exc
             return self._gen
 
+    def preload(self) -> dict:
+        """Load the model (and warm the captioner) ahead of the first reply.
+
+        Blocking: call off the event loop. Only does anything when some guild
+        already has the mode on, so a deployment that never uses it pays no
+        RAM. Both stay resident afterwards; nothing here unloads them.
+        """
+        started = self._clock()
+        if not (self.configured and self.state.any_enabled()):
+            return {"generator": False, "captioner": False}
+        gen = self._generator_or_none() is not None
+        captioner = self._warm_captioner()
+        result = {"generator": gen, "captioner": captioner}
+        self.log.event("unhinged.preloaded", seconds=round(self._clock() - started, 2), **result)
+        return result
+
+    def _warm_captioner(self) -> bool:
+        cap = self._get_captioner()
+        if cap is None:
+            return False
+        try:
+            return bool(cap._warm())
+        except Exception as exc:  # warming is best-effort; captions retry later
+            self.log.event("bot.error", where="captioner_warm", error=f"{type(exc).__name__}: {exc}")
+            return False
+
     def _generator_or_none(self) -> Any:
         """The loaded generator, or None (with a short retry back-off)."""
         if self._gen is None and self._load_failed_at is not None:
@@ -281,6 +311,10 @@ class UnhingedMode:
             return ToggleResult(False, UNAVAILABLE)
         self._load_failed_at = None
         self.state.set(guild_id, True)
+        if self._captioner is None and getattr(self.settings, "captioner_enabled", False):
+            # Warm the captioner in the background so the first image isn't
+            # the one that pays for loading it.
+            threading.Thread(target=self._warm_captioner, name="captioner-warm", daemon=True).start()
         nsfw = channel_is_nsfw(channel)
         self.log.event(
             "unhinged.on",

@@ -33,6 +33,7 @@ from .posttrain import AutoPostTrigger
 from .publish import GrowthPublisher
 from .slots import SlotMachine
 from .trainer import AutoTrainTrigger
+from .captioner import select_attachments
 from .unhinged_mode import UnhingedMode, UnhingedReply
 
 #: How often the background task drains the collection feed's coalescing buffer.
@@ -354,7 +355,10 @@ class BabbleClient(discord.Client):
         if self.unhinged.enabled(incoming.guild_id):
             # Claude is off for the whole guild, and age-restricted channels
             # (checked live, at reply time) get the unhinged model.
-            handler = self.unhinged.handler_for(message.channel, incoming.guild_id)
+            images = None
+            if self.unhinged.captioner_enabled and incoming.addressed_to_bot():
+                images = self._image_fetcher(message)
+            handler = self.unhinged.handler_for(message.channel, incoming.guild_id, images)
         replies = await self._think(handler, incoming)
         for reply in replies:
             if getattr(reply, "jackpot", None) is not None:
@@ -374,6 +378,32 @@ class BabbleClient(discord.Client):
             )
             if reply.continues:
                 self._schedule_prewarm(reply)
+
+    def _image_fetcher(self, message: discord.Message) -> Any:
+        """A thread-callable that downloads this message's image attachments.
+
+        Called from the worker thread, and only when the unhinged model is
+        about to answer. Type/size/count guards run before any bytes are read;
+        a failed download just drops that image.
+        """
+        loop = asyncio.get_running_loop()
+        picked = select_attachments(message.attachments)
+
+        async def read_all() -> list[bytes]:
+            out: list[bytes] = []
+            for att in picked:
+                try:
+                    out.append(await att.read())
+                except Exception as exc:  # noqa: BLE001
+                    self.log.event("bot.error", where="image_fetch", error=type(exc).__name__)
+            return out
+
+        def fetch() -> list[bytes]:
+            if not picked:
+                return []
+            return asyncio.run_coroutine_threadsafe(read_all(), loop).result(timeout=20)
+
+        return fetch
 
     async def _cash_out(self, message: discord.Message, reply: Any) -> Any:
         """Let a jackpot reply be rewritten by Claude, then hand back what to send.

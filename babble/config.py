@@ -456,6 +456,14 @@ class Settings:
     # How many (role, text) turns of context, current message included, the
     # unhinged model sees.
     unhinged_history_turns: int = 8
+    # Image captioner (babble/captioner.py): lets booper-unhinged react to
+    # pictures by appending `[image: <caption>]` to the user turn. Off by
+    # default so a deploy opts in; needs `transformers` + `Pillow` (the
+    # `vision` extra) and the model in the HF cache.
+    captioner_enabled: bool = False
+    captioner_model: str = "florence-community/Florence-2-base"
+    captioner_threads: int = 2
+    captioner_timeout_seconds: float = 8.0
 
     @classmethod
     def from_env(cls, root: Path | None = None) -> "Settings":
@@ -543,6 +551,11 @@ class Settings:
             slots_timeout_seconds=_env_float("BABBLE_SLOTS_TIMEOUT_SECONDS", 900.0),
             unhinged_model_dir=os.environ.get("BABBLE_UNHINGED_MODEL_DIR", "").strip(),
             unhinged_history_turns=_env_int("BABBLE_UNHINGED_HISTORY_TURNS", 8),
+            captioner_enabled=_env_bool("BABBLE_CAPTIONER", False),
+            captioner_model=os.environ.get("BABBLE_CAPTIONER_MODEL", "").strip()
+            or "florence-community/Florence-2-base",
+            captioner_threads=max(1, _env_int("BABBLE_CAPTIONER_THREADS", 2)),
+            captioner_timeout_seconds=_env_float("BABBLE_CAPTIONER_TIMEOUT", 8.0),
         )
 
     @classmethod

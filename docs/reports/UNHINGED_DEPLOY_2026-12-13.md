@@ -18,3 +18,10 @@ Runtime check: `NativeUnhingedGenerator` loads; replies 0.14–0.3 s; 45 tok/s d
 
 Rollback: remove the `BABBLE_UNHINGED_MODEL_DIR` line and restart — `/unhinged on` then reports
 the mode unavailable and every guild serves the normal model.
+
+## Captioner (same day, PR #67, merge 4ff03e2)
+
+`BABBLE_CAPTIONER=1` added to `.env` (previous at
+`backups/unhinged-deploy-2026-12-13/env.pre-captioner.bak`); Pillow 13.0.0 installed into the live
+venv. Model `florence-community/Florence-2-base` from the local HF cache, 2 threads, ~3.6 s/image
+after a one-time ~20 s load. Restart `bot.ready` 23:39:09 UTC. Rollback: remove the line, restart.

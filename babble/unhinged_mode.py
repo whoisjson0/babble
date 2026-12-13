@@ -45,6 +45,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, fields
 from typing import Any, Callable
 
+from .captioner import Captioner, with_image_tags
 from .config import Settings
 from .conversation import ConversationTurn
 from .core import Generation, IncomingMessage, Reply
@@ -179,6 +180,7 @@ class UnhingedMode:
         brain: Any,
         *,
         loader: Callable[..., Any] | None = None,
+        captioner: Any = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.settings = settings
@@ -186,6 +188,7 @@ class UnhingedMode:
         self.brain = brain
         self.state = UnhingedState(settings.unhinged_path, brain.ids)
         self._loader = loader
+        self._captioner = captioner
         self._clock = clock
         self._gen: Any = None
         self._gen_lock = threading.Lock()
@@ -196,6 +199,21 @@ class UnhingedMode:
         self._chain_lock = threading.Lock()
 
     # --- policy ----------------------------------------------------------
+
+    @property
+    def captioner_enabled(self) -> bool:
+        """Should the adapter bother fetching image attachments at all?"""
+        return self._captioner is not None or bool(getattr(self.settings, "captioner_enabled", False))
+
+    def _get_captioner(self) -> Any:
+        if self._captioner is None and getattr(self.settings, "captioner_enabled", False):
+            self._captioner = Captioner(
+                self.settings.captioner_model,
+                threads=self.settings.captioner_threads,
+                timeout=self.settings.captioner_timeout_seconds,
+                log=self.log,
+            )
+        return self._captioner
 
     @property
     def configured(self) -> bool:
@@ -307,12 +325,20 @@ class UnhingedMode:
 
     # --- replying --------------------------------------------------------
 
-    def handler_for(self, channel: Any, guild_id: object) -> Callable[[IncomingMessage], list]:
+    def handler_for(
+        self, channel: Any, guild_id: object, images: Any = None
+    ) -> Callable[[IncomingMessage], list]:
         """A `handle_message` replacement bound to this channel's *live* flag.
 
         The flag is read when the handler runs (after the bot lock is won), not
         when the message arrived, so a channel that lost its age restriction in
         the meantime is answered by the normal model.
+
+        `images` is the message's image attachments: a sequence of raw bytes,
+        or a zero-argument callable returning one (called from the worker
+        thread, and only if the unhinged model is actually about to answer, so
+        nothing is downloaded for a first-contact consent notice or a normal
+        reply). It is used for captioning only and never retained.
         """
 
         def handle(msg: IncomingMessage) -> list:
@@ -320,6 +346,7 @@ class UnhingedMode:
                 msg,
                 nsfw=lambda: channel_is_nsfw(channel),
                 still_enabled=lambda: self.enabled(guild_id),
+                images=images,
             )
 
         handle.__name__ = "handle_message"
@@ -331,6 +358,7 @@ class UnhingedMode:
         *,
         nsfw: Callable[[], bool],
         still_enabled: Callable[[], bool] | None = None,
+        images: Any = None,
     ) -> list:
         if still_enabled is not None and not still_enabled():
             return self.brain.handle_message(msg)
@@ -363,7 +391,7 @@ class UnhingedMode:
 
         view._conversation_history = history
         view._generation_prompt = generation_prompt
-        view.generator = lambda prompt: self._generate(gen, ctx, msg, prompt)
+        view.generator = lambda prompt: self._generate(gen, ctx, msg, prompt, images)
 
         replies = view.handle_message(msg)
         out: list = []
@@ -385,7 +413,44 @@ class UnhingedMode:
             )
         return out
 
-    def _generate(self, gen: Any, ctx: _Ctx, msg: IncomingMessage, prompt: str) -> Generation:
+    def _caption_turn(self, ctx: _Ctx, msg: IncomingMessage, prompt: str, images: Any) -> None:
+        """Fold `[image: ...]` tags into the current turn. Never raises.
+
+        Runs once per message (not per blocklist retry). If at least one image
+        was captioned, the attachment URLs are dropped from the turn so an
+        image-only message is just its tag(s); anything skipped changes nothing.
+        """
+        ctx.current = ctx.current or prompt
+        if images is None:
+            return
+        started = time.perf_counter()
+        captions: list[str] = []
+        try:
+            captioner = self._get_captioner()
+            if captioner is not None:
+                data = images() if callable(images) else images
+                captions = list(captioner.caption_images(list(data or ())))
+        except Exception as exc:  # a captioning problem must never cost the reply
+            self.log.event("bot.error", where="unhinged_caption", error=type(exc).__name__)
+            captions = []
+        if not captions:
+            return
+        text = ctx.current
+        for url in msg.attachment_urls:
+            text = text.replace(str(url), " ")
+        ctx.current = with_image_tags(" ".join(text.split()), captions)
+        self.log.event(
+            "unhinged.caption",
+            guild=self.log.guild(msg.guild_id),
+            channel=self.log.channel(msg.channel_id),
+            ms=round((time.perf_counter() - started) * 1000, 1),
+            count=len(captions),
+        )
+
+    def _generate(
+        self, gen: Any, ctx: _Ctx, msg: IncomingMessage, prompt: str, images: Any = None
+    ) -> Generation:
+        self._caption_turn(ctx, msg, prompt, images)
         turns = self._render(ctx.history, ctx.current or prompt)
         started = time.perf_counter()
         blocklist = self.brain.blocklist

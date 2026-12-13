@@ -472,7 +472,28 @@ fine-tune), that a server admin can switch on. Logic lives in
   by guild pseudonym), so it survives restarts and `!babble forget` has nothing
   of anyone's to remove there.
 - **Logs.** `unhinged.on`, `unhinged.off`, `unhinged.reply` (ms, chars; no
-  text), `unhinged.blocked`.
+  text), `unhinged.blocked`, `unhinged.caption` (ms, count; never the caption).
+- **Images (optional).** booper-unhinged was tuned on turns like
+  `[image: a plate of homemade ramen]`. With `BABBLE_CAPTIONER=1` (default off)
+  an image posted *to booper* in an age-restricted channel of an
+  unhinged-enabled guild is captioned (`babble/captioner.py`) and the tag is
+  appended to that user turn, one `[image: ...]` per image; an image-only
+  message becomes just the tag(s). The normal model path never sees images.
+  Needs `pip install -e ".[vision]"` (transformers + Pillow) and the model in
+  the HF cache. Settings: `BABBLE_CAPTIONER_MODEL` (default
+  `florence-community/Florence-2-base`, the native-transformers port of
+  `microsoft/Florence-2-base`, `<CAPTION>` task, no `trust_remote_code`),
+  `BABBLE_CAPTIONER_THREADS` (torch threads, default 2),
+  `BABBLE_CAPTIONER_TIMEOUT` (seconds per image, default 8; a slow image is
+  skipped). Guards: png/jpeg/webp/gif first frame only, <= 8 MB, <= 2 images per
+  message, downscaled to <= 768 px, runs on one worker thread off the event
+  loop, and images are downloaded only once the unhinged model is actually
+  about to answer (so not for a consent notice). Any failure just drops the
+  image; the reply still goes out. Image bytes and captions are never written
+  anywhere: not the corpus, not the logs, not any store; the caption exists only
+  in the generation history and the in-memory chain buffer. Measured on the
+  4-core i7-4790 (CPU, 2 threads): ~3.6 s/image, ~3 s model load; 4 threads
+  ~2.4 s.
 
 ## Content filter
 

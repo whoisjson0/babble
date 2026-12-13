@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().with_name("engine.cpp")
-ABI_VERSION = 5
+ABI_VERSION = 6
 # -march=haswell (AVX2 + FMA + F16C) rather than -march=native: the same build
 # key then means the same instructions and the same float results on any CPU
 # that passes the feature check.
@@ -182,6 +182,10 @@ def _declare(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.eng_create.argtypes = [i32, i32, i32, i32, i32, i32, i32, i32, f32]
     lib.eng_create_gqa.restype = vp
     lib.eng_create_gqa.argtypes = [i32, i32, i32, i32, i32, i32, i32, i32, i32, f32]
+    lib.eng_create_ex.restype = vp
+    lib.eng_create_ex.argtypes = [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, f32]
+    lib.eng_set_stop_tokens.restype = i32
+    lib.eng_set_stop_tokens.argtypes = [vp, vp, i32]
     lib.eng_set_lowrank.restype = i32
     lib.eng_set_lowrank.argtypes = [vp, i32]
     lib.eng_destroy.restype = None

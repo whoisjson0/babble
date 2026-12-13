@@ -6,6 +6,13 @@
 // config.json at load), so one build serves any top-1 Mixtral whose dimensions
 // are multiples of 16 -- including longer-context variants.
 //
+// Qwen2 (booper-unhinged, babble/unhinged_backend.py) runs on the same code as
+// a one-expert model: its dense SwiGLU MLP is "expert 0" (router all zeros),
+// the q/k/v biases are an optional per-layer vector (eng_set_vector kind 4),
+// and its head restricted to keep_ids is the first `vocab` rows of a larger
+// embedding table (eng_create_ex vocab_embed > vocab). Extra stop tokens
+// (eng_set_stop_tokens) end a stream like eos.
+//
 // W8A32: int8 weights with a per-output-channel fp32 scale, dequantized in
 // registers, fp32 activations/accumulation. Every weight matrix is repacked
 // once at load into a 16-row panel layout:
@@ -54,7 +61,7 @@
 #include <utility>
 #include <vector>
 
-#define BABBLE_NATIVE_ABI 5
+#define BABBLE_NATIVE_ABI 6
 
 namespace {
 
@@ -679,6 +686,7 @@ struct Layer {
   float* ln1 = nullptr;
   float* ln2 = nullptr;
   float* router = nullptr;  // [NE][H] fp32
+  float* bqkv = nullptr;    // optional fused q|k|v bias [QKV] (Qwen2), added before RoPE
   Mat qkv, o;
   std::vector<Mat> w13;  // panels interleaved: 2j = w1 rows 16j.., 2j+1 = w3 rows 16j..
   std::vector<Mat> w2;
@@ -720,9 +728,11 @@ struct Stream {
     cnt.assign(V, 0);
     hist.reserve(reserve);
   }
+  // Tokens outside [0, V) (embedding-only rows: prompt tokens the head can
+  // never emit) join the history but not the penalty counts.
   void push(int tok) {
     hist.push_back(tok);
-    if (cnt[tok]++ == 0) uniq.push_back(tok);
+    if ((size_t)tok < cnt.size() && cnt[tok]++ == 0) uniq.push_back(tok);
   }
 };
 
@@ -763,7 +773,10 @@ struct Engine {
   // geometry
   // NKV key/value heads (grouped-query attention: query head h reads KV head
   // h / G, G = NH / NKV); the fused qkv rows are [q: H | k: KVD | v: KVD].
-  int H = 0, NH = 0, HD = 0, NL = 0, NE = 0, FF = 0, V = 0, QKV = 0, maxctx = 0;
+  // V = head rows (logits per row, the sampler's id space); Vemb >= V =
+  // embedding rows: ids in [V, Vemb) can be fed but never emitted (a head
+  // restricted to a vocabulary prefix, e.g. booper-unhinged's keep_ids).
+  int H = 0, NH = 0, HD = 0, NL = 0, NE = 0, FF = 0, V = 0, Vemb = 0, QKV = 0, maxctx = 0;
   int NKV = 0, KVD = 0, G = 1;
   float eps = 1e-5f, attn_scale = 0.125f;
 
@@ -789,6 +802,12 @@ struct Engine {
   std::atomic<long> head2_calls{0}, head2_fallbacks{0}, head2_cands{0};
   float* cosT = nullptr;
   float* sinT = nullptr;  // [maxctx][HD/2]
+  // Extra stop tokens (eng_set_stop_tokens): with stop_at_eos, a stream that
+  // emits one ends exactly as on eos (the token is emitted). Empty = none.
+  std::vector<uint8_t> stop;
+  bool ends(const SampleParams& sp, int tok) const {
+    return sp.stop_at_eos && (tok == sp.eos_id || (!stop.empty() && (unsigned)tok < stop.size() && stop[tok]));
+  }
 
   // KV storage (see KV_FP32 / KV_FP16 / KV_Q16 below). K is kept in blocks of
   // 16 positions of kblk bytes each ([HD][16] elements, then 16 fp32 scales for
@@ -926,7 +945,7 @@ struct Engine {
 
   ~Engine() {
     for (auto& Ly : L) {
-      free(Ly.ln1); free(Ly.ln2); free(Ly.router);
+      free(Ly.ln1); free(Ly.ln2); free(Ly.router); free(Ly.bqkv);
       Ly.qkv.release();
       Ly.o.release();
       for (auto& m : Ly.w13) m.release();
@@ -1566,6 +1585,13 @@ void forward(Engine& E, int tid) {
     }
     split(QKV / 16, nt, tid, lo, hi);
     gemm(T.xs, T.ys, M, Ly.qkv, lo, hi, false, mq, T.qr, T.qsc);
+    if (Ly.bqkv) {  // this thread's columns only: no extra barrier
+      for (int m = 0; m < M; ++m) {
+        float* y = E.qkv + (size_t)m * QKV;
+        for (int c = lo * 16; c < hi * 16; c += 8)
+          _mm256_storeu_ps(y + c, _mm256_add_ps(_mm256_loadu_ps(y + c), _mm256_loadu_ps(Ly.bqkv + c)));
+      }
+    }
     E.pool.barrier();
 
     switch (E.kvmode) {
@@ -1803,7 +1829,7 @@ void head2_fix(Engine& E, float* lg, const float* x, const int32_t* uniq, int nu
     for (int i = 0; i + n <= hlen; ++i) {
       bool eq = true;
       for (int j = 0; j < n - 1 && eq; ++j) eq = hist[i + j] == tail[j];
-      if (eq) buf[hist[i + n - 1]] = -INFINITY;
+      if (eq && (unsigned)hist[i + n - 1] < (unsigned)V) buf[hist[i + n - 1]] = -INFINITY;
     }
   }
   // threshold search: count(buf > tau) in [N, 2N], tau = max - gap
@@ -1898,7 +1924,7 @@ bool warp(const float* logits, const Stream& st, const SampleParams& sp, Thread&
     for (int i = 0; i + n <= len; ++i) {
       bool eq = true;
       for (int j = 0; j < n - 1 && eq; ++j) eq = hs[i + j] == tail[j];
-      if (eq) buf[hs[i + n - 1]] = -INFINITY;
+      if (eq && (unsigned)hs[i + n - 1] < (unsigned)V) buf[hs[i + n - 1]] = -INFINITY;
     }
   }
   if (sp.frequency_penalty != 0.0f || sp.presence_penalty != 0.0f) {
@@ -2078,7 +2104,7 @@ void gen_body(void* arg, int tid) {
       int tok = J.cur[s];
       S.push(tok);
       S.count = 1;
-      if (J.sp.stop_at_eos && tok == J.sp.eos_id) S.active = false;
+      if (E.ends(J.sp, tok)) S.active = false;
       else J.active.push_back(s);
     }
     E.P = J.T;
@@ -2112,7 +2138,7 @@ void gen_body(void* arg, int tid) {
         Stream& S = J.st[s];
         S.push(J.cur[s]);
         S.count++;
-        if (J.sp.stop_at_eos && J.cur[s] == J.sp.eos_id) S.active = false;
+        if (E.ends(J.sp, J.cur[s])) S.active = false;
         else still.push_back(s);
       }
       J.active.swap(still);
@@ -2324,7 +2350,7 @@ void spec_accept(SpecJob& J, int a, Thread& T) {
     out[e++] = tok;
     S.push(tok);
     S.count++;
-    if ((J.sp.stop_at_eos && tok == J.sp.eos_id) || S.count >= J.max_new) {
+    if (E.ends(J.sp, tok) || S.count >= J.max_new) {
       S.active = false;
       break;
     }
@@ -2351,12 +2377,14 @@ extern "C" {
 int eng_abi_version() { return BABBLE_NATIVE_ABI; }
 
 // Returns nullptr if the geometry is outside what the kernels implement.
-void* eng_create_gqa(int nthreads, int hidden, int heads, int kv_heads, int layers, int experts, int inter, int vocab,
-                     int maxctx, float eps) {
+// `vocab` head rows (logits), `vocab_embed` >= vocab embedding rows (kind 7
+// holds all of them; the head is its first `vocab` rows).
+void* eng_create_ex(int nthreads, int hidden, int heads, int kv_heads, int layers, int experts, int inter, int vocab,
+                    int vocab_embed, int maxctx, float eps) {
   if (hidden <= 0 || heads <= 0 || hidden % heads || kv_heads <= 0 || heads % kv_heads) return nullptr;
   const int hd = hidden / heads;
   if (hidden % 16 || hd % 16 || inter % 16 || vocab % 16 || layers < 1 || experts < 1 || experts > MAX_NE ||
-      maxctx < 16 || vocab < 2)
+      maxctx < 16 || vocab < 2 || vocab_embed < vocab || vocab_embed % 16)
     return nullptr;
   Engine* E = new Engine();
   if (const char* pf = getenv("BABBLE_W4_PF")) g_q4_pf = std::max(0, atoi(pf));
@@ -2370,6 +2398,7 @@ void* eng_create_gqa(int nthreads, int hidden, int heads, int kv_heads, int laye
   E->NE = experts;
   E->FF = inter;
   E->V = vocab;
+  E->Vemb = vocab_embed;
   E->QKV = hidden + 2 * E->KVD;
   E->maxctx = maxctx;
   E->eps = eps;
@@ -2390,7 +2419,7 @@ void* eng_create_gqa(int nthreads, int hidden, int heads, int kv_heads, int laye
     }
   }
   E->normf = amalloc<float>(hidden);
-  E->lm.alloc(vocab, hidden);
+  E->lm.alloc(vocab_embed, hidden);
   E->tl.resize(E->nt);
   for (auto& t : E->tl) {
     t.xn = amalloc<float>((size_t)SMALL_M * hidden);
@@ -2415,6 +2444,11 @@ void* eng_create_gqa(int nthreads, int hidden, int heads, int kv_heads, int laye
   E->ensure_rows(64);
   E->pool.start(E->nt);
   return E;
+}
+
+void* eng_create_gqa(int nthreads, int hidden, int heads, int kv_heads, int layers, int experts, int inter, int vocab,
+                     int maxctx, float eps) {
+  return eng_create_ex(nthreads, hidden, heads, kv_heads, layers, experts, inter, vocab, vocab, maxctx, eps);
 }
 
 void* eng_create(int nthreads, int hidden, int heads, int layers, int experts, int inter, int vocab, int maxctx,
@@ -2477,7 +2511,7 @@ int eng_set_matrix(void* p, int kind, int layer, int expert, const int8_t* w, co
       put(Ly->w2[expert], [](int r) { return r; });
       return 0;
     case 7:
-      if (rows != E->V || cols != H) return -1;
+      if (rows != E->Vemb || cols != H) return -1;
       put(E->lm, [](int r) { return r; });
       return 0;
   }
@@ -2538,7 +2572,7 @@ int eng_set_matrix_q4(void* p, int kind, int layer, int expert, const int8_t* q,
       dst = [](int r) { return r; };
       break;
     case 7:
-      if (rows != E->V || cols != H) return -1;
+      if (rows != E->Vemb || cols != H) return -1;
       M = &E->lm;
       dst = [](int r) { return r; };
       break;
@@ -2575,16 +2609,34 @@ void eng_head2_stats(void* p, long long* out) {
 }
 
 // kind: 0=ln1 1=ln2 2=router[NE*H] (dequantized fp32) 3=final norm
+//       4=fused q|k|v bias [H + 2*KVD] (enables the bias for that layer)
 int eng_set_vector(void* p, int kind, int layer, const float* v) {
   Engine* E = static_cast<Engine*>(p);
   if (kind != 3 && (layer < 0 || layer >= E->NL)) return -3;
   switch (kind) {
+    case 4:
+      if (!E->L[layer].bqkv) E->L[layer].bqkv = amalloc<float>(E->QKV);
+      memcpy(E->L[layer].bqkv, v, (size_t)E->QKV * 4);
+      return 0;
     case 0: memcpy(E->L[layer].ln1, v, (size_t)E->H * 4); return 0;
     case 1: memcpy(E->L[layer].ln2, v, (size_t)E->H * 4); return 0;
     case 2: memcpy(E->L[layer].router, v, (size_t)E->NE * E->H * 4); return 0;
     case 3: memcpy(E->normf, v, (size_t)E->H * 4); return 0;
   }
   return -2;
+}
+
+// Extra stop tokens (head ids < V), see Engine::stop. n = 0 clears. Returns
+// 0, or -1 for an id outside the head.
+int eng_set_stop_tokens(void* p, const int32_t* ids, int n) {
+  Engine* E = static_cast<Engine*>(p);
+  for (int i = 0; i < n; ++i)
+    if (ids[i] < 0 || ids[i] >= E->V) return -1;
+  E->stop.clear();
+  if (n <= 0) return 0;
+  E->stop.assign(E->V, 0);
+  for (int i = 0; i < n; ++i) E->stop[ids[i]] = 1;
+  return 0;
 }
 
 // cos/sin tables [maxctx][HD/2]
@@ -2671,7 +2723,7 @@ int eng_generate(void* p, const int32_t* prompt, int T, int start, const void* k
   if (T < 1 || ns < 1 || max_new < 1 || T + max_new > E->maxctx) return -1;
   if (start < 0 || start >= T || (start > 0 && (!kv_in || kv_in_len < start))) return -1;
   for (int i = 0; i < T; ++i)
-    if (prompt[i] < 0 || prompt[i] >= E->V) return -2;
+    if (prompt[i] < 0 || prompt[i] >= E->Vemb) return -2;
   if (sp->eos_id < 0 || sp->eos_id >= E->V) return -2;
   GenJob J;
   J.t0 = now_s();
@@ -2731,7 +2783,7 @@ void* eng_spec_begin(void* p, const int32_t* prompt, int T, int start, const voi
   if (T < 1 || ns < 1 || max_new < 1 || kmax < 0 || kmax > 64 || T + max_new + kmax + 1 > E->maxctx) return nullptr;
   if (start < 0 || start >= T || (start > 0 && (!kv_in || kv_in_len < start))) return nullptr;
   for (int i = 0; i < T; ++i)
-    if (prompt[i] < 0 || prompt[i] >= E->V) return nullptr;
+    if (prompt[i] < 0 || prompt[i] >= E->Vemb) return nullptr;
   if (sp->eos_id < 0 || sp->eos_id >= E->V) return nullptr;
   SpecJob* J = new SpecJob();
   J->t0 = now_s();
@@ -2774,7 +2826,7 @@ void* eng_spec_begin(void* p, const int32_t* prompt, int T, int start, const voi
     first_tokens[s] = tok;
     S.push(tok);
     S.count = 1;
-    if ((sp->stop_at_eos && tok == sp->eos_id) || max_new <= 1) S.active = false;
+    if (E->ends(*sp, tok) || max_new <= 1) S.active = false;
     else J->active.push_back(s);
   }
   E->P = T;
@@ -2856,7 +2908,7 @@ int eng_forward_verify(void* p, const int32_t* ids, int T, int prefill, int chun
   Engine* E = static_cast<Engine*>(p);
   if (T < 1 || T > E->maxctx || prefill < 1 || prefill > T || chunk < 1) return -1;
   for (int i = 0; i < T; ++i)
-    if (ids[i] < 0 || ids[i] >= E->V) return -2;
+    if (ids[i] < 0 || ids[i] >= E->Vemb) return -2;
   E->ensure_rows(std::max(prefill, chunk));
   E->ensure_prefix(prefill);
   E->ensure_streams(1, T - prefill + chunk + 1);
@@ -2877,7 +2929,7 @@ int eng_forward_verify(void* p, const int32_t* ids, int T, int prefill, int chun
     const int c = std::min(chunk, T - i);
     for (int pass = junk ? 0 : 1; pass < 2; ++pass) {
       for (int j = 0; j < c; ++j) {
-        rows[j] = pass ? ids[i + j] : (int32_t)(((int64_t)ids[i + j] * 7 + 3 + j) % E->V);
+        rows[j] = pass ? ids[i + j] : (int32_t)(((int64_t)ids[i + j] * 7 + 3 + j) % E->Vemb);
         g[j] = i - prefill + j;
       }
       E->tokens = rows.data();

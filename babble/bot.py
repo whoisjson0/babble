@@ -14,7 +14,7 @@ import asyncio
 import os
 import re
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import discord
 from discord import app_commands
@@ -33,6 +33,7 @@ from .posttrain import AutoPostTrigger
 from .publish import GrowthPublisher
 from .slots import SlotMachine
 from .trainer import AutoTrainTrigger
+from .unhinged_mode import UnhingedMode, UnhingedReply
 
 #: How often the background task drains the collection feed's coalescing buffer.
 #: Shorter than the feed's window, so the last row of a trickle still posts a
@@ -137,6 +138,14 @@ class BabbleClient(discord.Client):
             callback=self._pretend,
         )
         self.tree.add_command(pretend)
+        self.unhinged = UnhingedMode(settings, log, self.brain)
+        unhinged = app_commands.Command(
+            name="unhinged",
+            description="Switch booper-unhinged on or off for this server (age-restricted channels only).",
+            callback=self._unhinged,
+        )
+        unhinged.guild_only = True
+        self.tree.add_command(unhinged)
 
     async def setup_hook(self) -> None:
         try:
@@ -195,6 +204,36 @@ class BabbleClient(discord.Client):
                 await interaction.followup.send("Benchmark failed; the error was recorded in the bot log.", ephemeral=True)
         finally:
             self._bench_running = False
+
+    @app_commands.describe(action="on, off, or status (default)")
+    async def _unhinged(
+        self,
+        interaction: discord.Interaction,
+        action: Literal["on", "off", "status"] = "status",
+    ) -> None:
+        """Admin toggle for unhinged mode; the policy lives in `unhinged_mode`."""
+        guild_id = interaction.guild_id
+        channel = interaction.channel
+        if action == "status":
+            text = self.unhinged.status(guild_id, channel)
+            await interaction.response.send_message(text, ephemeral=True)
+            return
+        perms = interaction.permissions
+        if guild_id is None or not perms.manage_guild:
+            await interaction.response.send_message(
+                "you need the manage server permission to switch unhinged mode.", ephemeral=True,
+            )
+            return
+        # Enabling may load the model, which outlasts Discord's 3s window.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        toggle = self.unhinged.enable if action == "on" else self.unhinged.disable
+        result = await asyncio.to_thread(toggle, guild_id, channel, interaction.user.id, perms)
+        await interaction.followup.send(result.message, ephemeral=True)
+        if result.ok and result.announce and channel is not None and hasattr(channel, "send"):
+            try:
+                await channel.send(result.announce)
+            except discord.HTTPException as exc:
+                self.log.event("bot.error", where="unhinged_warning", error=f"{type(exc).__name__}: {exc}")
 
     async def _is_owner(self, user: discord.abc.User) -> bool:
         """`BABBLE_OWNER_IDS` if set, else the Discord application's owner/team."""
@@ -311,7 +350,12 @@ class BabbleClient(discord.Client):
         if self.user and message.author.id == self.user.id:
             return
         incoming = await self._to_incoming(message)
-        replies = await self._think(self.brain.handle_message, incoming)
+        handler = self.brain.handle_message
+        if self.unhinged.enabled(incoming.guild_id):
+            # Claude is off for the whole guild, and age-restricted channels
+            # (checked live, at reply time) get the unhinged model.
+            handler = self.unhinged.handler_for(message.channel, incoming.guild_id)
+        replies = await self._think(handler, incoming)
         for reply in replies:
             if getattr(reply, "jackpot", None) is not None:
                 reply = await self._cash_out(message, reply)
@@ -319,6 +363,8 @@ class BabbleClient(discord.Client):
             if sent is None:
                 continue
             self.brain.remember(sent.id, reply)
+            if isinstance(reply, UnhingedReply):
+                self.unhinged.remember(sent.id, reply)
             self.log.event(
                 "bot.sent",
                 kind=reply.kind,

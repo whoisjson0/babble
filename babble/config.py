@@ -449,6 +449,14 @@ class Settings:
     # Client timeout for the one streamed request. Max effort can take minutes.
     slots_timeout_seconds: float = 900.0
 
+    # --- /unhinged mode (babble/unhinged_mode.py) ----------------------------
+    # Export directory of the booper-unhinged model. Empty = the feature is
+    # unavailable here: `/unhinged on` says so and does not enable.
+    unhinged_model_dir: str = ""
+    # How many (role, text) turns of context, current message included, the
+    # unhinged model sees.
+    unhinged_history_turns: int = 8
+
     @classmethod
     def from_env(cls, root: Path | None = None) -> "Settings":
         root = root or REPO_ROOT
@@ -533,6 +541,8 @@ class Settings:
             slots_voice_examples=_env_int("BABBLE_SLOTS_VOICE_EXAMPLES", 60),
             slots_drafts=_env_int("BABBLE_SLOTS_DRAFTS", 4),
             slots_timeout_seconds=_env_float("BABBLE_SLOTS_TIMEOUT_SECONDS", 900.0),
+            unhinged_model_dir=os.environ.get("BABBLE_UNHINGED_MODEL_DIR", "").strip(),
+            unhinged_history_turns=_env_int("BABBLE_UNHINGED_HISTORY_TURNS", 8),
         )
 
     @classmethod
@@ -586,6 +596,12 @@ class Settings:
     @property
     def exchanges_path(self) -> Path:
         return self.data_dir / "exchanges.json"
+
+    @property
+    def unhinged_path(self) -> Path:
+        """Which guilds have `/unhinged` on, keyed by guild pseudonym. See
+        `babble/unhinged_mode.py`."""
+        return self.data_dir / "unhinged.json"
 
     @property
     def slots_path(self) -> Path:

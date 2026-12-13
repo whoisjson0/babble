@@ -436,6 +436,44 @@ fallbacks="default"`). Events: `slots.roll` (pseudonym, symbols, jackpot, forced
 voided -- never the message) and `slots.cashout` (ok/fallback, reason, ms, model,
 token usage).
 
+## Unhinged mode (`/unhinged`)
+
+An opt-in second model, **booper-unhinged** (a chaotic, trash-talking Qwen
+fine-tune), that a server admin can switch on. Logic lives in
+`babble/unhinged_mode.py`; the runtime behind it is `babble/unhinged_backend.py`.
+
+- `/unhinged on|off|status`. Toggling needs **Manage Server**; anyone else gets
+  an ephemeral refusal. `status` is open to everyone (ephemeral). Turning it on
+  posts a visible warning in the channel.
+- **Age-restricted channels only.** It can be switched on from any channel, but
+  booper-unhinged answers only where the channel is NSFW *at the moment of the
+  reply* (the flag is re-read per message, so removing it stops it at once).
+  Threads inherit from their parent channel; an unresolvable parent counts as
+  not NSFW. Everywhere else booper stays the normal model.
+- **Claude is off for the whole guild while it is on**, including in non-NSFW
+  channels: no jackpot roll, no Claude call, nothing from those chats leaves the
+  box. Turning it off restores the jackpot.
+- **Availability.** Set `BABBLE_UNHINGED_MODEL_DIR` to the model export
+  directory; empty (the default) means the feature is unavailable and
+  `/unhinged on` says so and does not enable. The model loads lazily, once, and
+  generation runs off the event loop like normal generation.
+  `BABBLE_UNHINGED_HISTORY_TURNS` (default 8) is how many `(role, text)` turns
+  of context it sees.
+- **Safety.** Every reply goes through the content blocklist; a hit is
+  regenerated once, then replaced with a short neutral line. Nothing in
+  consent, blocklist or hashing is loosened.
+- **Capture.** Replies from the unhinged model are never retained as an
+  exchange, so they cannot be graded, corrected, or become post-train pairs.
+  What *people* say is captured under exactly the same consent rules as before.
+  Multi-turn context comes from an in-memory, expiring (1h), bounded buffer
+  keyed by the bot message a person replies to; it needs the person's current
+  corpus + corrections consent and is never written to disk.
+- **State.** Per-guild on/off lives in `data/unhinged.json` (atomic write, keyed
+  by guild pseudonym), so it survives restarts and `!babble forget` has nothing
+  of anyone's to remove there.
+- **Logs.** `unhinged.on`, `unhinged.off`, `unhinged.reply` (ms, chars; no
+  text), `unhinged.blocked`.
+
 ## Content filter
 
 **Be honest about what this is: a speed bump, not a guarantee.** A word list

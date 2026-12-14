@@ -25,3 +25,9 @@ the mode unavailable and every guild serves the normal model.
 `backups/unhinged-deploy-2026-12-13/env.pre-captioner.bak`); Pillow 13.0.0 installed into the live
 venv. Model `florence-community/Florence-2-base` from the local HF cache, 2 threads, ~3.6 s/image
 after a one-time ~20 s load. Restart `bot.ready` 23:39:09 UTC. Rollback: remove the line, restart.
+
+## Preload (PR #68, merge 3b3347d)
+
+Startup now loads booper-u1 and warms the captioner when any guild has the mode on
+(`unhinged.preloaded seconds=7.25 generator=True captioner=True` at 00:03:17 UTC). `.env` gained
+`BABBLE_CAPTIONER_THREADS=4` (~2.4 s/image); previous at `env.pre-preload.bak`. Bot RSS ~2.1 GB.

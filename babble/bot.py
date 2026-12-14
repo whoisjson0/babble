@@ -159,6 +159,15 @@ class BabbleClient(discord.Client):
         # flush is best-effort and off the event loop, exactly like every post.
         if self.feed is not None and self.feed.enabled:
             self.loop.create_task(self._flush_feed_loop())
+        # Load booper-unhinged (and its captioner) now if any server uses it,
+        # so the first unhinged reply after a restart doesn't pay for loading.
+        self.loop.create_task(self._preload_unhinged())
+
+    async def _preload_unhinged(self) -> None:
+        try:
+            await asyncio.to_thread(self.unhinged.preload)
+        except Exception as exc:  # never let warming take the bot down
+            self.log.event("bot.error", where="unhinged_preload", error=f"{type(exc).__name__}: {exc}")
 
     async def _bench(self, interaction: discord.Interaction) -> None:
         """One bounded inference benchmark; never capture or train on its prompt."""

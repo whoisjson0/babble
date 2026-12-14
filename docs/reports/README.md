@@ -21,3 +21,4 @@ inference tuning), see [`BENCHMARKS.md`](../../BENCHMARKS.md) and
 - [PRETRAIN_PROMOTE_LIVE.md](PRETRAIN_PROMOTE_LIVE.md) (2026-08-22) — promotion record for SSH's HF pretrain checkpoint going live on `beckett`'s box, with backup location, rollback command, and post-promotion verification.
 - [PRETRAIN_SYNTHETIC_REPORT_2026-08-20.md](PRETRAIN_SYNTHETIC_REPORT_2026-08-20.md) (2026-08-20) — fresh pretrain on the grown corpus plus a synthetic in-voice correction generator and combined post-train run; synthetic pairs work mechanically but the model still overfits at this scale.
 - [SSH_POSTTRAIN_REPORT.md](SSH_POSTTRAIN_REPORT.md) (2026-08-22) — stage-2 CPU post-train run against SSH's HF-hosted pretrain checkpoint and the real Discord corpus, isolated from the live install.
+- [UNHINGED_DEPLOY_2026-12-13.md](UNHINGED_DEPLOY_2026-12-13.md) — booper-unhinged (booper-u1) wired live behind /unhinged
